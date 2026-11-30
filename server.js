@@ -285,13 +285,32 @@ function defaultDatabase() {
         lastSync: "Aguardando vínculo",
       },
       openai: {
-        connected: Boolean(process.env.OPENAI_API_KEY),
-        label: "Motor de IA (OpenAI)",
-        apiKey: process.env.OPENAI_API_KEY || "",
-        model: process.env.OPENAI_MODEL || "gpt-4o-mini",
-        lastSync: process.env.OPENAI_API_KEY
-          ? "Configurado via servidor"
-          : "Modo estruturado local (cole a API Key para IA avançada)",
+        connected: Boolean(
+          process.env.GEMINI_API_KEY ||
+            process.env.GROQ_API_KEY ||
+            process.env.OPENAI_API_KEY
+        ),
+        label: "Motor de IA (Gemini / Groq / OpenAI)",
+        provider:
+          process.env.AI_PROVIDER ||
+          (process.env.GROQ_API_KEY ? "groq" : "gemini"),
+        apiKey:
+          process.env.GEMINI_API_KEY ||
+          process.env.GROQ_API_KEY ||
+          process.env.OPENAI_API_KEY ||
+          "",
+        model:
+          process.env.AI_MODEL ||
+          process.env.OPENAI_MODEL ||
+          (process.env.GROQ_API_KEY
+            ? "llama-3.3-70b-versatile"
+            : "gemini-3.5-flash-lite"),
+        lastSync:
+          process.env.GEMINI_API_KEY ||
+          process.env.GROQ_API_KEY ||
+          process.env.OPENAI_API_KEY
+            ? "Configurado via servidor"
+            : "Modo local gratuito (cole chave Gemini ou Groq para IA avançada)",
       },
     },
     morningCashCheck: {
@@ -423,7 +442,10 @@ function sanitizeStateForClient(db) {
       openai: {
         ...db.connections.openai,
         hasApiKey: Boolean(
-          db.connections.openai.apiKey || process.env.OPENAI_API_KEY
+          db.connections.openai.apiKey ||
+            process.env.GEMINI_API_KEY ||
+            process.env.GROQ_API_KEY ||
+            process.env.OPENAI_API_KEY
         ),
         apiKey: maskSecret(db.connections.openai.apiKey),
       },
@@ -444,6 +466,14 @@ function addLog(db, text) {
 }
 
 function getEffectiveConfig(db) {
+  const rawModel =
+    db.connections.openai.model ||
+    process.env.AI_MODEL ||
+    process.env.OPENAI_MODEL ||
+    "gemini-3.5-flash-lite";
+  const normalizedModel =
+    rawModel === "gemini-2.5-flash" ? "gemini-3.5-flash-lite" : rawModel;
+
   return {
     whatsappPhoneId:
       db.connections.whatsappBusinessApi.phoneNumberId ||
@@ -486,28 +516,94 @@ function getEffectiveConfig(db) {
       db.connections.financeiroPix.endpointUrl ||
       process.env.FINANCE_WEBHOOK_URL ||
       "",
-    openAiKey: db.connections.openai.apiKey || process.env.OPENAI_API_KEY || "",
-    openAiModel:
-      db.connections.openai.model || process.env.OPENAI_MODEL || "gpt-4o-mini",
+    aiProvider: (() => {
+      const key =
+        db.connections.openai.apiKey ||
+        process.env.GEMINI_API_KEY ||
+        process.env.GROQ_API_KEY ||
+        process.env.OPENAI_API_KEY ||
+        "";
+      if (key.startsWith("AIza")) return "gemini";
+      if (key.startsWith("gsk_")) return "groq";
+      if (key.startsWith("sk-")) return "openai";
+      return (
+        db.connections.openai.provider || process.env.AI_PROVIDER || "gemini"
+      );
+    })(),
+    aiApiKey:
+      db.connections.openai.apiKey ||
+      process.env.GEMINI_API_KEY ||
+      process.env.GROQ_API_KEY ||
+      process.env.OPENAI_API_KEY ||
+      "",
+    aiModel: normalizedModel,
+    openAiKey:
+      db.connections.openai.apiKey ||
+      process.env.GEMINI_API_KEY ||
+      process.env.GROQ_API_KEY ||
+      process.env.OPENAI_API_KEY ||
+      "",
+    openAiModel: normalizedModel,
   };
 }
 
 /**
- * Chamada unificada à OpenAI API (com fallback seguro se não houver chave configurada).
+ * Chamada unificada aos provedores de IA (Google Gemini 3.5/3.8, Groq ou OpenAI),
+ * com fallback automático em caso de sobrecarga e fallback local gratuito.
  */
 async function callOpenAI(db, { systemPrompt, userPrompt, temperature = 0.35 }) {
   const cfg = getEffectiveConfig(db);
-  if (!cfg.openAiKey) return null;
+  if (!cfg.aiApiKey) return null;
 
   try {
-    const resp = await fetch("https://api.openai.com/v1/chat/completions", {
+    // 1. Provedor Google Gemini (AI Studio - Grátis: gemini-3.5-flash-lite / gemini-3.8-flash)
+    if (cfg.aiProvider === "gemini") {
+      const primaryModel = cfg.aiModel || "gemini-3.5-flash-lite";
+      const candidates =
+        primaryModel === "gemini-3.5-flash-lite"
+          ? ["gemini-3.5-flash-lite"]
+          : [primaryModel, "gemini-3.5-flash-lite"];
+
+      for (const modelId of candidates) {
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+          modelId
+        )}:generateContent?key=${encodeURIComponent(cfg.aiApiKey)}`;
+        const resp = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            systemInstruction: { parts: [{ text: systemPrompt }] },
+            contents: [{ role: "user", parts: [{ text: userPrompt }] }],
+            generationConfig: { temperature },
+          }),
+        });
+        if (resp.ok) {
+          const data = await resp.json();
+          const text = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+          if (text) return text;
+        } else {
+          console.error(`Gemini (${modelId}) erro:`, resp.status);
+        }
+      }
+      return null;
+    }
+
+    // 2. Provedor Groq (Grátis e ultrarrápido) ou 3. OpenAI
+    const endpoint =
+      cfg.aiProvider === "groq"
+        ? "https://api.groq.com/openai/v1/chat/completions"
+        : "https://api.openai.com/v1/chat/completions";
+    const defaultModel =
+      cfg.aiProvider === "groq" ? "llama-3.3-70b-versatile" : "gpt-4o-mini";
+
+    const resp = await fetch(endpoint, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${cfg.openAiKey}`,
+        Authorization: `Bearer ${cfg.aiApiKey}`,
       },
       body: JSON.stringify({
-        model: cfg.openAiModel,
+        model: cfg.aiModel || defaultModel,
         temperature,
         messages: [
           { role: "system", content: systemPrompt },
@@ -516,13 +612,13 @@ async function callOpenAI(db, { systemPrompt, userPrompt, temperature = 0.35 }) 
       }),
     });
     if (!resp.ok) {
-      console.error("OpenAI API erro:", resp.status);
+      console.error(`IA (${cfg.aiProvider}) API erro:`, resp.status);
       return null;
     }
     const data = await resp.json();
     return data?.choices?.[0]?.message?.content?.trim() || null;
   } catch (err) {
-    console.error("Erro de rede OpenAI:", err?.message || err);
+    console.error("Erro de rede Motor de IA:", err?.message || err);
     return null;
   }
 }
@@ -1549,29 +1645,69 @@ app.post("/api/connections/:key/test", requireAuth, async (req, res) => {
   }
 
   if (key === "openai") {
-    if (!cfg.openAiKey) {
+    if (!cfg.aiApiKey) {
       return res.json({
         ok: false,
-        message: "Cole sua OpenAI API Key (sk-...) para ativar os agentes com IA generativa.",
+        message:
+          "Cole uma chave gratuita do Google Gemini (AIza...), Groq (gsk_...) ou OpenAI (sk-...).",
       });
     }
     try {
-      const resp = await fetch("https://api.openai.com/v1/models", {
-        headers: { Authorization: `Bearer ${cfg.openAiKey}` },
+      if (cfg.aiProvider === "gemini") {
+        const modelName = cfg.aiModel || "gemini-3.5-flash-lite";
+        const resp = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(
+            cfg.aiApiKey
+          )}`
+        );
+        if (resp.ok) {
+          db.connections.openai.connected = true;
+          db.connections.openai.provider = "gemini";
+          db.connections.openai.model = modelName;
+          db.connections.openai.lastSync = `Gemini OK (${modelName}) às ${nowTimeLabel()}`;
+          saveDatabase(db);
+          return res.json({
+            ok: true,
+            message: `Google Gemini conectado com sucesso (modelo ${modelName})!`,
+            state: sanitizeStateForClient(db),
+          });
+        }
+        return res.json({
+          ok: false,
+          message: `Google Gemini recusou a chave (HTTP ${resp.status}). Confira no AI Studio.`,
+        });
+      }
+
+      const isGroq = cfg.aiProvider === "groq";
+      const modelsUrl = isGroq
+        ? "https://api.groq.com/openai/v1/models"
+        : "https://api.openai.com/v1/models";
+      const modelName =
+        cfg.aiModel || (isGroq ? "llama-3.3-70b-versatile" : "gpt-4o-mini");
+
+      const resp = await fetch(modelsUrl, {
+        headers: { Authorization: `Bearer ${cfg.aiApiKey}` },
       });
       if (resp.ok) {
         db.connections.openai.connected = true;
-        db.connections.openai.lastSync = `OpenAI OK (${cfg.openAiModel}) às ${nowTimeLabel()}`;
+        db.connections.openai.provider = isGroq ? "groq" : "openai";
+        db.connections.openai.lastSync = `${
+          isGroq ? "Groq" : "OpenAI"
+        } OK (${modelName}) às ${nowTimeLabel()}`;
         saveDatabase(db);
         return res.json({
           ok: true,
-          message: `OpenAI conectada com sucesso (modelo ${cfg.openAiModel})!`,
+          message: `${
+            isGroq ? "Groq" : "OpenAI"
+          } conectado com sucesso (modelo ${modelName})!`,
           state: sanitizeStateForClient(db),
         });
       }
       return res.json({
         ok: false,
-        message: `OpenAI recusou a chave (HTTP ${resp.status}).`,
+        message: `${
+          isGroq ? "Groq" : "OpenAI"
+        } recusou a chave (HTTP ${resp.status}).`,
       });
     } catch (err) {
       return res.json({ ok: false, message: `Erro de rede: ${err.message}` });
