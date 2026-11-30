@@ -402,6 +402,8 @@ function defaultDatabase() {
     campaigns: [],
     carousels: [],
     transactions: [],
+    // Guarda apenas os dossiês compactos finais (sem texto bruto de 400 páginas) para manter o Supabase leve
+    processAnalyses: [],
     agents: defaultAgents(),
     activityLog: [],
   };
@@ -449,6 +451,9 @@ function hydrateDatabase(parsed) {
     campaigns: Array.isArray(parsed.campaigns) ? parsed.campaigns : [],
     carousels: Array.isArray(parsed.carousels) ? parsed.carousels : [],
     transactions: Array.isArray(parsed.transactions) ? parsed.transactions : [],
+    processAnalyses: Array.isArray(parsed.processAnalyses)
+      ? parsed.processAnalyses.slice(0, 40)
+      : [],
     agents:
       Array.isArray(parsed.agents) && parsed.agents.length > 0
         ? parsed.agents
@@ -729,7 +734,6 @@ function sanitizeStateForClient(db) {
 
 function addLog(db, text) {
   const timeNow = nowTimeLabel();
-  // Evita spam idêntico no mesmo minuto
   if (
     db.activityLog[0] &&
     db.activityLog[0].text === text &&
@@ -774,7 +778,6 @@ function getEffectiveConfig(db) {
     if (effectiveKey.startsWith("sk-apx-")) return "apinex";
     if (effectiveKey.startsWith("AIza")) return "gemini";
     if (effectiveKey.startsWith("gsk_")) return "groq";
-    // Respeita se o usuário escolheu apinex manualmente mesmo se a chave começar com sk-
     if (selectedProvider === "apinex") return "apinex";
     if (effectiveKey.startsWith("sk-")) return "openai";
     return selectedProvider || "claude";
@@ -957,25 +960,39 @@ async function testAiProviderGeneration(cfg) {
 }
 
 /**
- * Chamada unificada aos provedores de IA (Anthropic Claude, APInex, Google Gemini, Groq ou OpenAI),
- * injetando o treinamento personalizado do escritório e registrando avisos visíveis em caso de falha.
+ * Chamada detalhada de IA retornando texto + contagem real de tokens + status de retry (429/503).
  */
-async function callOpenAI(db, { systemPrompt, userPrompt, temperature = 0.35 }) {
+async function callAiWithUsage(
+  db,
+  { systemPrompt, userPrompt, temperature = 0.35, maxTokens = 1500 }
+) {
   const cfg = getEffectiveConfig(db);
-  if (!cfg.aiApiKey) return null;
+  if (!cfg.aiApiKey) {
+    return {
+      ok: false,
+      status: 400,
+      retryable: false,
+      error:
+        "Nenhuma chave de IA vinculada. Abra 'Vincular Contas -> 2. Motor de IA' para configurar.",
+      provider: cfg.aiProvider,
+      model: cfg.aiModel,
+    };
+  }
 
   const customTraining = String(db.settings?.firmTrainingPrompt || "").trim();
   const enrichedSystemPrompt = customTraining
     ? `${systemPrompt}\n\nDIRETRIZES E TREINAMENTO PERSONALIZADO DO ESCRITÓRIO (DRA. JANCIELI):\n${customTraining}`
     : systemPrompt;
 
+  const estIn = Math.ceil((enrichedSystemPrompt.length + userPrompt.length) / 4);
+
   try {
-    // 1. Provedor Anthropic Claude (sk-ant-... | claude-haiku-5-5 / claude-sonnet-5-5)
+    // 1. Provedor Anthropic Claude
     if (cfg.aiProvider === "claude") {
       const modelId = cfg.aiModel || "claude-haiku-5-5";
       const payload = {
         model: modelId,
-        max_tokens: 1500,
+        max_tokens: maxTokens,
         system: enrichedSystemPrompt,
         messages: [{ role: "user", content: userPrompt }],
       };
@@ -992,24 +1009,35 @@ async function callOpenAI(db, { systemPrompt, userPrompt, temperature = 0.35 }) 
         },
         body: JSON.stringify(payload),
       });
+      const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
-        const errBody = await resp.json().catch(() => ({}));
-        const reason = errBody?.error?.message || `HTTP ${resp.status}`;
-        console.error(`Claude (${modelId}) erro:`, reason);
-        addLog(
-          db,
-          `Aviso IA (Claude / ${modelId}): ${reason}. Resposta padrão utilizada.`
-        );
-        return null;
+        const reason = data?.error?.message || `HTTP ${resp.status}`;
+        return {
+          ok: false,
+          status: resp.status,
+          retryable: resp.status === 429 || resp.status >= 500,
+          error: `Claude (${modelId}): ${reason}`,
+          provider: "claude",
+          model: modelId,
+        };
       }
-      const data = await resp.json();
       const textBlock = Array.isArray(data?.content)
         ? data.content.find((b) => b.type === "text" && b.text)
         : null;
-      return textBlock?.text?.trim() || null;
+      const text = textBlock?.text?.trim() || "";
+      return {
+        ok: Boolean(text),
+        text,
+        provider: "claude",
+        model: modelId,
+        inputTokens: Number(data?.usage?.input_tokens || estIn),
+        outputTokens: Number(
+          data?.usage?.output_tokens || Math.ceil(text.length / 4)
+        ),
+      };
     }
 
-    // 2. Provedor Google Gemini (AI Studio - Grátis: gemini-2.5-flash / gemini-2.5-flash-lite)
+    // 2. Provedor Google Gemini
     if (cfg.aiProvider === "gemini") {
       const primaryModel = cfg.aiModel || "gemini-2.5-flash";
       const candidates =
@@ -1017,6 +1045,7 @@ async function callOpenAI(db, { systemPrompt, userPrompt, temperature = 0.35 }) 
           ? ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
           : [primaryModel, "gemini-2.5-flash"];
 
+      let lastStatus = 500;
       let lastReason = "";
       for (const modelId of candidates) {
         const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
@@ -1028,27 +1057,43 @@ async function callOpenAI(db, { systemPrompt, userPrompt, temperature = 0.35 }) 
           body: JSON.stringify({
             systemInstruction: { parts: [{ text: enrichedSystemPrompt }] },
             contents: [{ role: "user", parts: [{ text: userPrompt }] }],
-            generationConfig: { temperature },
+            generationConfig: { temperature, maxOutputTokens: maxTokens },
           }),
         });
+        const data = await resp.json().catch(() => ({}));
         if (resp.ok) {
-          const data = await resp.json();
-          const text = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
-          if (text) return text;
+          const text = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || "";
+          if (text) {
+            return {
+              ok: true,
+              text,
+              provider: "gemini",
+              model: modelId,
+              inputTokens: Number(
+                data?.usageMetadata?.promptTokenCount || estIn
+              ),
+              outputTokens: Number(
+                data?.usageMetadata?.candidatesTokenCount ||
+                  Math.ceil(text.length / 4)
+              ),
+            };
+          }
         } else {
-          const errBody = await resp.json().catch(() => ({}));
-          lastReason = errBody?.error?.message || `HTTP ${resp.status}`;
-          console.error(`Gemini (${modelId}) erro:`, lastReason);
+          lastStatus = resp.status;
+          lastReason = data?.error?.message || `HTTP ${resp.status}`;
         }
       }
-      addLog(
-        db,
-        `Aviso IA (Gemini): ${lastReason || "falha na resposta"}. Resposta padrão utilizada.`
-      );
-      return null;
+      return {
+        ok: false,
+        status: lastStatus,
+        retryable: lastStatus === 429 || lastStatus >= 500,
+        error: `Gemini: ${lastReason || "falha na resposta"}`,
+        provider: "gemini",
+        model: primaryModel,
+      };
     }
 
-    // 3. Provedor APInex (Check-in Grátis), Groq (Grátis) ou OpenAI
+    // 3. Provedor APInex, Groq ou OpenAI
     const endpoint =
       cfg.aiProvider === "apinex"
         ? "https://api.apinex.bond/v1/chat/completions"
@@ -1068,6 +1113,7 @@ async function callOpenAI(db, { systemPrompt, userPrompt, temperature = 0.35 }) 
         ? [primaryModel, "free/gpt-6-luna"]
         : [primaryModel];
 
+    let lastStatus = 500;
     let lastReason = "";
     for (const modelId of candidateModels) {
       const resp = await fetch(endpoint, {
@@ -1079,42 +1125,80 @@ async function callOpenAI(db, { systemPrompt, userPrompt, temperature = 0.35 }) 
         body: JSON.stringify({
           model: modelId,
           temperature,
+          max_tokens: maxTokens,
           messages: [
             { role: "system", content: enrichedSystemPrompt },
             { role: "user", content: userPrompt },
           ],
         }),
       });
+      const data = await resp.json().catch(() => ({}));
       if (resp.ok) {
-        const data = await resp.json();
-        const text = data?.choices?.[0]?.message?.content?.trim();
-        if (text) return text;
+        const text = data?.choices?.[0]?.message?.content?.trim() || "";
+        if (text) {
+          return {
+            ok: true,
+            text,
+            provider: cfg.aiProvider,
+            model: modelId,
+            inputTokens: Number(data?.usage?.prompt_tokens || estIn),
+            outputTokens: Number(
+              data?.usage?.completion_tokens || Math.ceil(text.length / 4)
+            ),
+          };
+        }
       } else {
-        const errBody = await resp.json().catch(() => ({}));
-        lastReason = errBody?.error?.message || `HTTP ${resp.status}`;
-        console.error(
-          `IA (${cfg.aiProvider} - ${modelId}) API erro:`,
-          lastReason
-        );
+        lastStatus = resp.status;
+        lastReason = data?.error?.message || `HTTP ${resp.status}`;
       }
     }
-    addLog(
-      db,
-      `Aviso IA (${cfg.aiProvider.toUpperCase()}): ${
+
+    return {
+      ok: false,
+      status: lastStatus,
+      retryable: lastStatus === 429 || lastStatus >= 500,
+      error: `${cfg.aiProvider.toUpperCase()}: ${
         lastReason || "limite atingido ou check-in pendente"
-      }. Resposta padrão utilizada.`
-    );
-    return null;
+      }`,
+      provider: cfg.aiProvider,
+      model: primaryModel,
+    };
   } catch (err) {
-    console.error("Erro de rede Motor de IA:", err?.message || err);
-    addLog(
-      db,
-      `Aviso IA (${cfg.aiProvider}): falha de rede (${
-        err?.message || "timeout"
-      }). Resposta padrão utilizada.`
-    );
-    return null;
+    return {
+      ok: false,
+      status: 503,
+      retryable: true,
+      error: `Erro de rede (${cfg.aiProvider}): ${err?.message || "timeout"}`,
+      provider: cfg.aiProvider,
+      model: cfg.aiModel,
+    };
   }
+}
+
+/**
+ * Wrapper compatível para os 6 agentes operacionais (registra aviso em O Que Andou se falhar).
+ */
+async function callOpenAI(
+  db,
+  { systemPrompt, userPrompt, temperature = 0.35, maxTokens = 1500 }
+) {
+  const cfg = getEffectiveConfig(db);
+  if (!cfg.aiApiKey) return null;
+
+  const result = await callAiWithUsage(db, {
+    systemPrompt,
+    userPrompt,
+    temperature,
+    maxTokens,
+  });
+  if (result.ok && result.text) return result.text;
+
+  console.error("IA aviso:", result.error);
+  addLog(
+    db,
+    `Aviso IA (${result.error || cfg.aiProvider}). Resposta padrão utilizada.`
+  );
+  return null;
 }
 
 /**
@@ -1823,6 +1907,7 @@ app.get("/health", async (_req, res) => {
     aiModel: cfg.aiModel,
     calendarConfigured: Boolean(cfg.calendarToken || cfg.calendarWebhookUrl),
     metaAdsConfigured: Boolean(cfg.metaAdAccountId && cfg.metaAdsToken),
+    processAnalyzerEnabled: true,
   });
 });
 
@@ -1868,7 +1953,6 @@ app.post("/webhook/whatsapp", async (req, res) => {
   const db = loadDatabase();
   const cfg = getEffectiveConfig(db);
 
-  // 1. Valida assinatura X-Hub-Signature-256 se o App Secret da Meta estiver configurado
   if (cfg.metaAppSecret && req.rawBody) {
     const signatureHeader = String(req.headers["x-hub-signature-256"] || "");
     const expectedSig =
@@ -1939,7 +2023,6 @@ app.post("/webhook/whatsapp", async (req, res) => {
     let processedCount = 0;
 
     for (const msg of incomingList) {
-      // 2. Ignora reenvios duplicados da Meta com o mesmo wamid
       if (msg.wamid) {
         if (db.processedMessageIds.includes(msg.wamid)) {
           continue;
@@ -2203,7 +2286,6 @@ app.post("/api/connections/:key/test", requireAuth, async (req, res) => {
     return res.status(404).json({ ok: false, message: "Conexão não encontrada." });
   }
 
-  // Monta cópia temporária com o rascunho recebido sem salvar nada antes do teste passar
   const draftFields =
     req.body?.fields && typeof req.body.fields === "object" ? req.body.fields : {};
   const candidateConn = { ...db.connections[key] };
@@ -2369,6 +2451,309 @@ app.post("/api/connections/:key/test", requireAuth, async (req, res) => {
   return res.status(404).json({ ok: false, message: "Conexão não encontrada." });
 });
 
+/* ============================================================================
+   ANALISADOR ECONÔMICO DE PROCESSOS PDF (200 A 400+ PÁGINAS — MAP-REDUCE + RAG)
+============================================================================ */
+
+// Etapa 1 (Map): extrai apenas os fatos jurídicos relevantes de um bloco compacto de texto
+app.post("/api/process/analyze-chunk", requireAuth, async (req, res) => {
+  const db = loadDatabase();
+  const {
+    fileName,
+    chunkIndex,
+    totalChunks,
+    pageRange,
+    text,
+    focusArea,
+    customInstruction,
+  } = req.body || {};
+
+  const cleanText = String(text || "").trim();
+  if (!cleanText) {
+    return res.status(400).json({ ok: false, error: "Bloco de texto vazio." });
+  }
+  if (cleanText.length > 85000) {
+    return res.status(413).json({
+      ok: false,
+      error: "Bloco excede o tamanho seguro (85 mil caracteres). Divida em blocos menores.",
+    });
+  }
+
+  const systemPrompt = `Você é um Assistente Jurídico Sênior da Dra. Jancieli Conhaqui Advocacia especialista em leitura técnica e econômica de autos processuais brasileiros (PJe, e-SAJ, Projudi, eProc).
+Sua tarefa nesta etapa (Bloco ${chunkIndex} de ${totalChunks} — Páginas ${pageRange}) é extrair APENAS informações juridicamente relevantes em tópicos ultraconcisos para economizar tokens na consolidação final.
+
+REGRAS ESTRITAS:
+- NUNCA invente dados, datas, valores ou decisões que não estejam no texto.
+- Cite sempre a página entre colchetes, ex.: [p. 14].
+- Ignore completamente burocracia irrelevante (procurações comuns, comprovantes de envio, certidões genéricas de publicação, cabeçalhos repetidos).
+- Capture apenas o que realmente importa:
+  * Identificação (número CNJ, vara, partes, advogados, valor da causa) se aparecer neste trecho.
+  * Peças principais (Inicial, Contestação, Réplica, Recursos, Embargos, Manifestações) e seus argumentos centrais.
+  * Decisões, despachos, liminares, sentenças, acórdãos e dispositivos/condenações.
+  * Datas críticas, prazos, audiências, prescrição/decadência.
+  * Valores, cálculos, pedidos líquidos, verbas deferidas/indeferidas.
+  * Provas relevantes (laudos periciais, depoimentos de testemunhas, documentos decisivos).
+- Se este bloco contiver apenas anexos burocráticos sem relevância jurídica, responda em 1 linha: "Bloco sem peças decisórias relevantes (apenas anexos/burocracia)."`;
+
+  const userPrompt = `Arquivo: ${fileName || "Processo.pdf"}
+Área/Foco: ${focusArea || "Análise Jurídica Geral"}
+${customInstruction ? `Pedido específico da Dra. Jancieli: ${customInstruction}` : ""}
+
+TEXTO EXTRAÍDO (Páginas ${pageRange}):
+${cleanText}`;
+
+  const ai = await callAiWithUsage(db, {
+    systemPrompt,
+    userPrompt,
+    temperature: 0.2,
+    maxTokens: 1100,
+  });
+
+  if (!ai.ok) {
+    return res.status(ai.status || 502).json({
+      ok: false,
+      retryable: Boolean(ai.retryable),
+      error: ai.error || "Falha ao analisar bloco na IA.",
+    });
+  }
+
+  return res.json({
+    ok: true,
+    chunkIndex,
+    pageRange,
+    summary: ai.text,
+    provider: ai.provider,
+    model: ai.model,
+    usage: {
+      inputTokens: ai.inputTokens || 0,
+      outputTokens: ai.outputTokens || 0,
+    },
+  });
+});
+
+// Etapa 2 (Reduce): consolida todos os extratos em um Dossiê Jurídico completo e salva apenas o resumo no Supabase
+app.post("/api/process/consolidate", requireAuth, async (req, res) => {
+  const db = loadDatabase();
+  const {
+    fileName,
+    totalPages,
+    analyzedPages,
+    scannedPages,
+    mode,
+    focusArea,
+    customInstruction,
+    chunkSummaries,
+    tokenStats,
+  } = req.body || {};
+
+  if (!Array.isArray(chunkSummaries) || chunkSummaries.length === 0) {
+    return res
+      .status(400)
+      .json({ ok: false, error: "Nenhum resumo de bloco enviado para consolidação." });
+  }
+
+  const combinedExtracts = chunkSummaries
+    .map(
+      (c, i) =>
+        `=== BLOCO ${i + 1} (Páginas ${c.pageRange || "?"}) ===\n${String(
+          c.summary || ""
+        ).trim()}`
+    )
+    .join("\n\n")
+    .slice(0, 120000);
+
+  const systemPrompt = `Você é um Advogado Sênior e Consultor Processual da Dra. Jancieli Conhaqui Advocacia.
+Consolide os extratos abaixo em um DOSSIÊ JURÍDICO COMPLETO, objetivo, fiel aos autos e imediatamente acionável pela advogada.
+
+ESTRUTURA OBRIGATÓRIA DA RESPOSTA (em Português do Brasil claro e técnico):
+1. **IDENTIFICAÇÃO DO PROCESSO** (Número CNJ, Vara/Comarca/Tribunal, Classe/Área, Partes, Valor da Causa — informe "Não localizado nos trechos analisados" caso algum item não apareça).
+2. **RESUMO EXECUTIVO** (visão geral clara do litígio e fase atual em 1 a 2 parágrafos).
+3. **LINHA DO TEMPO CRONOLÓGICA** (principais marcos processuais ordenados por data, sempre citando [p. X]).
+4. **PEDIDOS DA PARTE AUTORA vs. TESE DA DEFESA** (comparativo direto dos pontos controvertidos).
+5. **PROVAS, DEPOIMENTOS E LAUDOS DECISIVOS** (o que efetivamente pesa a favor e contra, com [p. X]).
+6. **DECISÕES, SENTENÇAS, ACÓRDÃOS E VALORES** (resumo fiel dos dispositivos, deferimentos, indeferimentos e cálculos).
+7. **RISCOS, NULIDADES, PRAZOS E PONTOS DE ATENÇÃO** (alertas críticos que a Dra. Jancieli não pode deixar passar).
+8. **ESTRATÉGIA E PRÓXIMOS PASSOS SUGERIDOS** (recomendações práticas e diretas para atuação no processo).
+
+REGRAS:
+- Jamais invente fatos, números de processo, artigos ou páginas.
+- Preserve as citações de página [p. X] para a advogada conferir no PDF original em segundos.`;
+
+  const userPrompt = `Arquivo: ${fileName || "Processo.pdf"}
+Total de páginas no PDF: ${totalPages || "?"} | Páginas analisadas: ${analyzedPages || "?"} (${
+    mode === "economy" ? "Modo Ultra-Econômico - Triagem Inteligente" : "Modo Leitura Integral"
+  }) | Páginas sem texto (imagem/scan): ${scannedPages || 0}
+Foco Jurídico: ${focusArea || "Análise Jurídica Geral"}
+${customInstruction ? `Objetivo/Instrução específica da Dra. Jancieli: ${customInstruction}` : ""}
+
+EXTRATOS EXTRAÍDOS DOS AUTOS:
+${combinedExtracts}`;
+
+  const ai = await callAiWithUsage(db, {
+    systemPrompt,
+    userPrompt,
+    temperature: 0.25,
+    maxTokens: 3200,
+  });
+
+  if (!ai.ok) {
+    return res.status(ai.status || 502).json({
+      ok: false,
+      retryable: Boolean(ai.retryable),
+      error: ai.error || "Falha ao consolidar análise final.",
+    });
+  }
+
+  const totalInputTokens =
+    Number(tokenStats?.inputTokens || 0) + Number(ai.inputTokens || 0);
+  const totalOutputTokens =
+    Number(tokenStats?.outputTokens || 0) + Number(ai.outputTokens || 0);
+
+  const savedRecord = {
+    id: `proc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    fileName: String(fileName || "Processo.pdf").slice(0, 140),
+    totalPages: Number(totalPages) || 0,
+    analyzedPages: Number(analyzedPages) || 0,
+    scannedPages: Number(scannedPages) || 0,
+    mode: mode === "economy" ? "economy" : "full",
+    focusArea: String(focusArea || "Análise Jurídica Geral"),
+    customInstruction: String(customInstruction || "").slice(0, 400),
+    provider: ai.provider,
+    model: ai.model,
+    inputTokens: totalInputTokens,
+    outputTokens: totalOutputTokens,
+    charsSavedPct: Number(tokenStats?.charsSavedPct || 0),
+    analysis: ai.text,
+    qaHistory: [],
+    createdAt: `${todayIsoBrazil().split("-").reverse().join("/")} às ${nowTimeLabel()}`,
+  };
+
+  if (!Array.isArray(db.processAnalyses)) db.processAnalyses = [];
+  db.processAnalyses.unshift(savedRecord);
+  // Mantém no máximo 40 dossiês compactos para manter o banco JSON no Supabase super leve
+  if (db.processAnalyses.length > 40) {
+    db.processAnalyses = db.processAnalyses.slice(0, 40);
+  }
+
+  addLog(
+    db,
+    `Processo analisado: "${savedRecord.fileName}" (${savedRecord.analyzedPages}/${savedRecord.totalPages} págs • ${
+      totalInputTokens + totalOutputTokens
+    } tokens no ${ai.model}).`
+  );
+  saveDatabase(db);
+
+  return res.json({
+    ok: true,
+    record: savedRecord,
+    usage: {
+      inputTokens: ai.inputTokens || 0,
+      outputTokens: ai.outputTokens || 0,
+      totalInputTokens,
+      totalOutputTokens,
+    },
+    state: sanitizeStateForClient(db),
+  });
+});
+
+// Etapa 3 (Perguntas Direcionadas / RAG Local): responde perguntas usando apenas as páginas relevantes + resumo
+app.post("/api/process/ask", requireAuth, async (req, res) => {
+  const db = loadDatabase();
+  const { analysisId, fileName, consolidatedSummary, question, relevantExcerpts } =
+    req.body || {};
+
+  const cleanQuestion = String(question || "").trim();
+  if (!cleanQuestion) {
+    return res.status(400).json({ ok: false, error: "Digite uma pergunta sobre o processo." });
+  }
+
+  const excerpts = Array.isArray(relevantExcerpts) ? relevantExcerpts.slice(0, 12) : [];
+  const excerptsBlock = excerpts
+    .map(
+      (ex) =>
+        `--- [Página ${ex.page}] ---\n${String(ex.text || "").slice(0, 4500)}`
+    )
+    .join("\n\n")
+    .slice(0, 48000);
+
+  const systemPrompt = `Você é o Assistente Jurídico da Dra. Jancieli Conhaqui Advocacia respondendo a uma consulta pontual sobre os autos do processo "${
+    fileName || "Processo.pdf"
+  }".
+REGRAS:
+- Responda de forma direta, precisa e fundamentada exclusivamente no dossiê e nos trechos recuperados abaixo.
+- Cite sempre os números de página [p. X] onde a informação foi encontrada.
+- Se a informação não constar nos trechos fornecidos, diga claramente que não apareceu nas páginas recuperadas e sugira qual palavra-chave buscar.`;
+
+  const userPrompt = `DOSSIÊ CONSOLIDADO DO PROCESSO:
+${String(consolidatedSummary || "").slice(0, 14000)}
+
+TRECHOS MAIS RELEVANTES RECUPERADOS DO PDF:
+${excerptsBlock || "(Nenhum trecho adicional do PDF carregado nesta sessão — responda com base no dossiê consolidado.)"}
+
+PERGUNTA DA DRA. JANCIELI:
+${cleanQuestion}`;
+
+  const ai = await callAiWithUsage(db, {
+    systemPrompt,
+    userPrompt,
+    temperature: 0.2,
+    maxTokens: 1400,
+  });
+
+  if (!ai.ok) {
+    return res.status(ai.status || 502).json({
+      ok: false,
+      retryable: Boolean(ai.retryable),
+      error: ai.error || "Falha ao responder pergunta na IA.",
+    });
+  }
+
+  const qaEntry = {
+    id: `qa-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    question: cleanQuestion,
+    answer: ai.text,
+    pagesUsed: excerpts.map((e) => e.page),
+    tokensUsed: (ai.inputTokens || 0) + (ai.outputTokens || 0),
+    createdAt: nowTimeLabel(),
+  };
+
+  if (analysisId && Array.isArray(db.processAnalyses)) {
+    const rec = db.processAnalyses.find((p) => p.id === analysisId);
+    if (rec) {
+      if (!Array.isArray(rec.qaHistory)) rec.qaHistory = [];
+      rec.qaHistory.push(qaEntry);
+      if (rec.qaHistory.length > 25) rec.qaHistory = rec.qaHistory.slice(-25);
+      rec.inputTokens = Number(rec.inputTokens || 0) + Number(ai.inputTokens || 0);
+      rec.outputTokens = Number(rec.outputTokens || 0) + Number(ai.outputTokens || 0);
+      saveDatabase(db);
+    }
+  }
+
+  return res.json({
+    ok: true,
+    qaEntry,
+    usage: {
+      inputTokens: ai.inputTokens || 0,
+      outputTokens: ai.outputTokens || 0,
+    },
+    state: sanitizeStateForClient(db),
+  });
+});
+
+// Excluir dossiê salvo do histórico
+app.delete("/api/process/analyses/:id", requireAuth, (req, res) => {
+  const db = loadDatabase();
+  if (!Array.isArray(db.processAnalyses)) db.processAnalyses = [];
+  const target = db.processAnalyses.find((p) => p.id === req.params.id);
+  if (!target) {
+    return res.status(404).json({ ok: false, error: "Análise não encontrada." });
+  }
+  db.processAnalyses = db.processAnalyses.filter((p) => p.id !== req.params.id);
+  addLog(db, `Dossiê de processo removido: "${target.fileName}".`);
+  saveDatabase(db);
+  return res.json({ ok: true, state: sanitizeStateForClient(db) });
+});
+
 // CRM: criar lead/contato com qualificação e agendamento pelo SDR de IA
 app.post("/api/clients", requireAuth, async (req, res) => {
   const db = loadDatabase();
@@ -2481,7 +2866,6 @@ app.patch("/api/clients/:id", requireAuth, (req, res) => {
   if (stage) {
     client.stage = String(stage);
     client.lastContactDate = todayIsoBrazil();
-    // Permite um novo ciclo de pós-venda caso mude de etapa
     client.postSaleCompleted = false;
   }
   if (dealValue !== undefined) client.dealValue = Number(dealValue) || 0;
@@ -2603,7 +2987,6 @@ app.post("/api/agents/pos-venda/run", requireAuth, async (req, res) => {
     const eligibleStage = /confirmada|fechado|cliente ativo/i.test(client.stage || "");
     if (!eligibleStage) continue;
 
-    // Evita repetir pós-venda se já existe um pendente ou se já foi concluído para esta etapa
     const alreadyPending = db.approvals.some(
       (a) =>
         a.clientId === client.id &&
@@ -2935,7 +3318,6 @@ app.post("/api/approvals/:id/approve", requireAuth, async (req, res) => {
 
   const executionNotes = [];
 
-  // 1. Disparo no WhatsApp (SDR, Atendimento, Pós-Venda ou Cobrança)
   if (target.toPhone) {
     const wa = await sendWhatsAppMessage(db, {
       toPhone: target.toPhone,
@@ -2944,7 +3326,6 @@ app.post("/api/approvals/:id/approve", requireAuth, async (req, res) => {
     executionNotes.push(wa.sent ? "WhatsApp enviado" : `WhatsApp: ${wa.reason}`);
   }
 
-  // 2. Criação real de evento na Agenda (SDR Agendamento)
   if (target.actionType === "whatsapp_and_calendar" && target.proposedSlot) {
     const cal = await createCalendarEvent(db, {
       summary: `Triagem Jurídica — ${target.targetContact}`,
@@ -2955,7 +3336,6 @@ app.post("/api/approvals/:id/approve", requireAuth, async (req, res) => {
     executionNotes.push(cal.created ? "Evento criado na agenda" : `Agenda: ${cal.reason}`);
   }
 
-  // 3. Pausa real de anúncio caro no Meta Ads
   if (target.actionType === "pause_meta_ad") {
     const adRes = await pauseMetaAd(db, target.externalAdId);
     executionNotes.push(adRes.paused ? "Anúncio pausado no Meta Ads" : adRes.reason);
