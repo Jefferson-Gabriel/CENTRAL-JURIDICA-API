@@ -324,21 +324,25 @@ function defaultDatabase() {
         connected: Boolean(
           process.env.ANTHROPIC_API_KEY ||
             process.env.CLAUDE_API_KEY ||
+            process.env.APINEX_API_KEY ||
             process.env.GEMINI_API_KEY ||
             process.env.GROQ_API_KEY ||
             process.env.OPENAI_API_KEY
         ),
-        label: "Motor de IA (Claude / Gemini / Groq / OpenAI)",
+        label: "Motor de IA (Claude / APInex / Gemini / Groq / OpenAI)",
         provider:
           process.env.AI_PROVIDER ||
           (process.env.ANTHROPIC_API_KEY || process.env.CLAUDE_API_KEY
             ? "claude"
+            : process.env.APINEX_API_KEY
+            ? "apinex"
             : process.env.GROQ_API_KEY
             ? "groq"
             : "gemini"),
         apiKey:
           process.env.ANTHROPIC_API_KEY ||
           process.env.CLAUDE_API_KEY ||
+          process.env.APINEX_API_KEY ||
           process.env.GEMINI_API_KEY ||
           process.env.GROQ_API_KEY ||
           process.env.OPENAI_API_KEY ||
@@ -348,17 +352,20 @@ function defaultDatabase() {
           process.env.OPENAI_MODEL ||
           (process.env.ANTHROPIC_API_KEY || process.env.CLAUDE_API_KEY
             ? "claude-haiku-5-5"
+            : process.env.APINEX_API_KEY
+            ? "free/claude-sonnet-4.6"
             : process.env.GROQ_API_KEY
             ? "llama-3.3-70b-versatile"
             : "gemini-3.5-flash-lite"),
         lastSync:
           process.env.ANTHROPIC_API_KEY ||
           process.env.CLAUDE_API_KEY ||
+          process.env.APINEX_API_KEY ||
           process.env.GEMINI_API_KEY ||
           process.env.GROQ_API_KEY ||
           process.env.OPENAI_API_KEY
             ? "Configurado via servidor"
-            : "Aguardando chave API (Claude, Gemini ou Groq)",
+            : "Aguardando chave API (Claude, APInex, Gemini ou Groq)",
       },
     },
     morningCashCheck: {
@@ -619,6 +626,7 @@ function sanitizeStateForClient(db) {
           db.connections.openai.apiKey ||
             process.env.ANTHROPIC_API_KEY ||
             process.env.CLAUDE_API_KEY ||
+            process.env.APINEX_API_KEY ||
             process.env.GEMINI_API_KEY ||
             process.env.GROQ_API_KEY ||
             process.env.OPENAI_API_KEY
@@ -697,11 +705,13 @@ function getEffectiveConfig(db) {
         db.connections.openai.apiKey ||
         process.env.ANTHROPIC_API_KEY ||
         process.env.CLAUDE_API_KEY ||
+        process.env.APINEX_API_KEY ||
         process.env.GEMINI_API_KEY ||
         process.env.GROQ_API_KEY ||
         process.env.OPENAI_API_KEY ||
         "";
       if (key.startsWith("sk-ant-")) return "claude";
+      if (key.startsWith("sk-apx-")) return "apinex";
       if (key.startsWith("AIza")) return "gemini";
       if (key.startsWith("gsk_")) return "groq";
       if (key.startsWith("sk-")) return "openai";
@@ -713,6 +723,7 @@ function getEffectiveConfig(db) {
       db.connections.openai.apiKey ||
       process.env.ANTHROPIC_API_KEY ||
       process.env.CLAUDE_API_KEY ||
+      process.env.APINEX_API_KEY ||
       process.env.GEMINI_API_KEY ||
       process.env.GROQ_API_KEY ||
       process.env.OPENAI_API_KEY ||
@@ -722,6 +733,7 @@ function getEffectiveConfig(db) {
       db.connections.openai.apiKey ||
       process.env.ANTHROPIC_API_KEY ||
       process.env.CLAUDE_API_KEY ||
+      process.env.APINEX_API_KEY ||
       process.env.GEMINI_API_KEY ||
       process.env.GROQ_API_KEY ||
       process.env.OPENAI_API_KEY ||
@@ -731,7 +743,7 @@ function getEffectiveConfig(db) {
 }
 
 /**
- * Chamada unificada aos provedores de IA (Anthropic Claude, Google Gemini, Groq ou OpenAI),
+ * Chamada unificada aos provedores de IA (Anthropic Claude, APInex, Google Gemini, Groq ou OpenAI),
  * injetando o treinamento personalizado do escritório da Dra. Jancieli.
  */
 async function callOpenAI(db, { systemPrompt, userPrompt, temperature = 0.35 }) {
@@ -809,35 +821,54 @@ async function callOpenAI(db, { systemPrompt, userPrompt, temperature = 0.35 }) 
       return null;
     }
 
-    // 3. Provedor Groq (Grátis) ou 4. OpenAI
+    // 3. Provedor APInex (Check-in Grátis), Groq (Grátis) ou OpenAI
     const endpoint =
-      cfg.aiProvider === "groq"
+      cfg.aiProvider === "apinex"
+        ? "https://api.apinex.bond/v1/chat/completions"
+        : cfg.aiProvider === "groq"
         ? "https://api.groq.com/openai/v1/chat/completions"
         : "https://api.openai.com/v1/chat/completions";
     const defaultModel =
-      cfg.aiProvider === "groq" ? "llama-3.3-70b-versatile" : "gpt-4o-mini";
+      cfg.aiProvider === "apinex"
+        ? "free/claude-sonnet-4.6"
+        : cfg.aiProvider === "groq"
+        ? "llama-3.3-70b-versatile"
+        : "gpt-4o-mini";
 
-    const resp = await fetch(endpoint, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${cfg.aiApiKey}`,
-      },
-      body: JSON.stringify({
-        model: cfg.aiModel || defaultModel,
-        temperature,
-        messages: [
-          { role: "system", content: enrichedSystemPrompt },
-          { role: "user", content: userPrompt },
-        ],
-      }),
-    });
-    if (!resp.ok) {
-      console.error(`IA (${cfg.aiProvider}) API erro:`, resp.status);
-      return null;
+    const primaryModel = cfg.aiModel || defaultModel;
+    const candidateModels =
+      cfg.aiProvider === "apinex" && primaryModel !== "free/gpt-6-luna"
+        ? [primaryModel, "free/gpt-6-luna"]
+        : [primaryModel];
+
+    for (const modelId of candidateModels) {
+      const resp = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${cfg.aiApiKey}`,
+        },
+        body: JSON.stringify({
+          model: modelId,
+          temperature,
+          messages: [
+            { role: "system", content: enrichedSystemPrompt },
+            { role: "user", content: userPrompt },
+          ],
+        }),
+      });
+      if (resp.ok) {
+        const data = await resp.json();
+        const text = data?.choices?.[0]?.message?.content?.trim();
+        if (text) return text;
+      } else {
+        console.error(
+          `IA (${cfg.aiProvider} - ${modelId}) API erro:`,
+          resp.status
+        );
+      }
     }
-    const data = await resp.json();
-    return data?.choices?.[0]?.message?.content?.trim() || null;
+    return null;
   } catch (err) {
     console.error("Erro de rede Motor de IA:", err?.message || err);
     return null;
@@ -1894,7 +1925,7 @@ app.post("/api/connections/:key/test", requireAuth, async (req, res) => {
       return res.json({
         ok: false,
         message:
-          "Cole a chave do Claude (sk-ant-...), Google Gemini (AIza...), Groq (gsk_...) ou OpenAI (sk-...).",
+          "Cole a chave do Claude (sk-ant-...), APInex (sk-apx-...), Google Gemini (AIza...), Groq (gsk_...) ou OpenAI (sk-...).",
       });
     }
     try {
@@ -1959,36 +1990,41 @@ app.post("/api/connections/:key/test", requireAuth, async (req, res) => {
         });
       }
 
+      const isApinex = cfg.aiProvider === "apinex";
       const isGroq = cfg.aiProvider === "groq";
-      const modelsUrl = isGroq
+      const modelsUrl = isApinex
+        ? "https://api.apinex.bond/v1/models"
+        : isGroq
         ? "https://api.groq.com/openai/v1/models"
         : "https://api.openai.com/v1/models";
+      const providerLabel = isApinex ? "APInex" : isGroq ? "Groq" : "OpenAI";
+      const providerKey = isApinex ? "apinex" : isGroq ? "groq" : "openai";
       const modelName =
-        cfg.aiModel || (isGroq ? "llama-3.3-70b-versatile" : "gpt-4o-mini");
+        cfg.aiModel ||
+        (isApinex
+          ? "free/claude-sonnet-4.6"
+          : isGroq
+          ? "llama-3.3-70b-versatile"
+          : "gpt-4o-mini");
 
       const resp = await fetch(modelsUrl, {
         headers: { Authorization: `Bearer ${cfg.aiApiKey}` },
       });
       if (resp.ok) {
         db.connections.openai.connected = true;
-        db.connections.openai.provider = isGroq ? "groq" : "openai";
-        db.connections.openai.lastSync = `${
-          isGroq ? "Groq" : "OpenAI"
-        } OK (${modelName}) às ${nowTimeLabel()}`;
+        db.connections.openai.provider = providerKey;
+        db.connections.openai.model = modelName;
+        db.connections.openai.lastSync = `${providerLabel} OK (${modelName}) às ${nowTimeLabel()}`;
         saveDatabase(db);
         return res.json({
           ok: true,
-          message: `${
-            isGroq ? "Groq" : "OpenAI"
-          } conectado com sucesso (modelo ${modelName})!`,
+          message: `${providerLabel} conectado com sucesso (modelo ${modelName})!`,
           state: sanitizeStateForClient(db),
         });
       }
       return res.json({
         ok: false,
-        message: `${
-          isGroq ? "Groq" : "OpenAI"
-        } recusou a chave (HTTP ${resp.status}).`,
+        message: `${providerLabel} recusou a chave (HTTP ${resp.status}).`,
       });
     } catch (err) {
       return res.json({ ok: false, message: `Erro de rede: ${err.message}` });
