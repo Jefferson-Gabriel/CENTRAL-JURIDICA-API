@@ -55,6 +55,26 @@ const DATA_FILE = path.resolve(
 );
 
 /**
+ * Configuração do Banco de Dados Permanente (Supabase REST API over HTTPS).
+ */
+const SUPABASE_URL = String(process.env.SUPABASE_URL || "")
+  .trim()
+  .replace(/\/+$/, "");
+const SUPABASE_SERVICE_ROLE_KEY = String(
+  process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_KEY || ""
+).trim();
+const SUPABASE_TABLE = String(
+  process.env.SUPABASE_TABLE || "central_juridica_state"
+).trim();
+const SUPABASE_ROW_ID = String(
+  process.env.SUPABASE_ROW_ID || "jancieli_main"
+).trim();
+
+function isSupabaseConfigured() {
+  return Boolean(SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY);
+}
+
+/**
  * Helpers de data/hora no fuso do Brasil (America/Sao_Paulo).
  */
 function nowTimeLabel() {
@@ -344,74 +364,193 @@ function defaultDatabase() {
   };
 }
 
-function loadDatabase() {
-  try {
-    if (!fs.existsSync(DATA_FILE)) {
-      const initial = defaultDatabase();
-      saveDatabase(initial);
-      return initial;
-    }
-    const raw = fs.readFileSync(DATA_FILE, "utf8");
-    const parsed = JSON.parse(raw);
-    const base = defaultDatabase();
-    return {
-      ...base,
-      ...parsed,
-      settings: { ...base.settings, ...(parsed.settings || {}) },
-      morningCashCheck: {
-        ...base.morningCashCheck,
-        ...(parsed.morningCashCheck || {}),
+function hydrateDatabase(parsed) {
+  const base = defaultDatabase();
+  if (!parsed || typeof parsed !== "object") return base;
+  return {
+    ...base,
+    ...parsed,
+    settings: { ...base.settings, ...(parsed.settings || {}) },
+    morningCashCheck: {
+      ...base.morningCashCheck,
+      ...(parsed.morningCashCheck || {}),
+    },
+    connections: {
+      whatsappBusinessApi: {
+        ...base.connections.whatsappBusinessApi,
+        ...(parsed.connections?.whatsappBusinessApi || {}),
       },
-      connections: {
-        whatsappBusinessApi: {
-          ...base.connections.whatsappBusinessApi,
-          ...(parsed.connections?.whatsappBusinessApi || {}),
-        },
-        googleCalendar: {
-          ...base.connections.googleCalendar,
-          ...(parsed.connections?.googleCalendar || {}),
-        },
-        financeiroPix: {
-          ...base.connections.financeiroPix,
-          ...(parsed.connections?.financeiroPix || {}),
-        },
-        adsMeta: {
-          ...base.connections.adsMeta,
-          ...(parsed.connections?.adsMeta || {}),
-        },
-        openai: {
-          ...base.connections.openai,
-          ...(parsed.connections?.openai || {}),
-        },
+      googleCalendar: {
+        ...base.connections.googleCalendar,
+        ...(parsed.connections?.googleCalendar || {}),
       },
-      clients: Array.isArray(parsed.clients) ? parsed.clients : [],
-      approvals: Array.isArray(parsed.approvals) ? parsed.approvals : [],
-      routines: Array.isArray(parsed.routines) ? parsed.routines : [],
-      campaigns: Array.isArray(parsed.campaigns) ? parsed.campaigns : [],
-      carousels: Array.isArray(parsed.carousels) ? parsed.carousels : [],
-      transactions: Array.isArray(parsed.transactions) ? parsed.transactions : [],
-      agents:
-        Array.isArray(parsed.agents) && parsed.agents.length > 0
-          ? parsed.agents
-          : base.agents,
-      activityLog: Array.isArray(parsed.activityLog) ? parsed.activityLog : [],
-    };
-  } catch (err) {
-    console.error("Erro ao ler banco, iniciando base limpa:", err);
-    return defaultDatabase();
-  }
+      financeiroPix: {
+        ...base.connections.financeiroPix,
+        ...(parsed.connections?.financeiroPix || {}),
+      },
+      adsMeta: {
+        ...base.connections.adsMeta,
+        ...(parsed.connections?.adsMeta || {}),
+      },
+      openai: {
+        ...base.connections.openai,
+        ...(parsed.connections?.openai || {}),
+      },
+    },
+    clients: Array.isArray(parsed.clients) ? parsed.clients : [],
+    approvals: Array.isArray(parsed.approvals) ? parsed.approvals : [],
+    routines: Array.isArray(parsed.routines) ? parsed.routines : [],
+    campaigns: Array.isArray(parsed.campaigns) ? parsed.campaigns : [],
+    carousels: Array.isArray(parsed.carousels) ? parsed.carousels : [],
+    transactions: Array.isArray(parsed.transactions) ? parsed.transactions : [],
+    agents:
+      Array.isArray(parsed.agents) && parsed.agents.length > 0
+        ? parsed.agents
+        : base.agents,
+    activityLog: Array.isArray(parsed.activityLog) ? parsed.activityLog : [],
+  };
 }
 
 /**
- * Escrita atômica para evitar corrupção do JSON.
+ * Camada de Persistência Híbrida (Memória + Supabase Cloud + Backup JSON local).
  */
-function saveDatabase(db) {
+let memoryDb = null;
+let supabaseSynced = false;
+let supabaseLastError = "";
+let saveQueue = Promise.resolve();
+
+function writeLocalBackup(db) {
   try {
     const tmpFile = `${DATA_FILE}.tmp`;
     fs.writeFileSync(tmpFile, JSON.stringify(db, null, 2), "utf8");
     fs.renameSync(tmpFile, DATA_FILE);
   } catch (err) {
-    console.error("Erro ao salvar banco:", err);
+    console.warn("Aviso ao salvar backup JSON local:", err?.message || err);
+  }
+}
+
+function readLocalBackup() {
+  try {
+    if (!fs.existsSync(DATA_FILE)) return null;
+    const raw = fs.readFileSync(DATA_FILE, "utf8");
+    return hydrateDatabase(JSON.parse(raw));
+  } catch {
+    return null;
+  }
+}
+
+async function fetchStateFromSupabase() {
+  if (!isSupabaseConfigured()) return null;
+  try {
+    const url = `${SUPABASE_URL}/rest/v1/${encodeURIComponent(
+      SUPABASE_TABLE
+    )}?id=eq.${encodeURIComponent(SUPABASE_ROW_ID)}&select=data`;
+    const resp = await fetch(url, {
+      headers: {
+        apikey: SUPABASE_SERVICE_ROLE_KEY,
+        Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
+      },
+    });
+    if (!resp.ok) {
+      const errTxt = await resp.text().catch(() => "");
+      supabaseLastError = `HTTP ${resp.status}: ${errTxt.slice(0, 160)}`;
+      console.error("Erro ao ler Supabase:", supabaseLastError);
+      return null;
+    }
+    const rows = await resp.json();
+    supabaseSynced = true;
+    supabaseLastError = "";
+    if (Array.isArray(rows) && rows.length > 0 && rows[0]?.data) {
+      return hydrateDatabase(rows[0].data);
+    }
+    return "EMPTY";
+  } catch (err) {
+    supabaseLastError = err?.message || "Erro de rede Supabase";
+    console.error("Erro de rede ao ler Supabase:", supabaseLastError);
+    return null;
+  }
+}
+
+async function pushStateToSupabase(snapshotObj) {
+  if (!isSupabaseConfigured()) return false;
+  try {
+    const url = `${SUPABASE_URL}/rest/v1/${encodeURIComponent(SUPABASE_TABLE)}`;
+    const resp = await fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        apikey: SUPABASE_SERVICE_ROLE_KEY,
+        Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
+        Prefer: "resolution=merge-duplicates,return=minimal",
+      },
+      body: JSON.stringify({
+        id: SUPABASE_ROW_ID,
+        data: snapshotObj,
+        updated_at: new Date().toISOString(),
+      }),
+    });
+    if (!resp.ok) {
+      const errTxt = await resp.text().catch(() => "");
+      supabaseLastError = `HTTP ${resp.status}: ${errTxt.slice(0, 160)}`;
+      console.error("Erro ao salvar no Supabase:", supabaseLastError);
+      return false;
+    }
+    supabaseSynced = true;
+    supabaseLastError = "";
+    return true;
+  } catch (err) {
+    supabaseLastError = err?.message || "Erro de rede ao gravar Supabase";
+    console.error("Erro de rede ao salvar no Supabase:", supabaseLastError);
+    return false;
+  }
+}
+
+async function initDatabase() {
+  if (isSupabaseConfigured()) {
+    const remote = await fetchStateFromSupabase();
+    if (remote && remote !== "EMPTY") {
+      memoryDb = remote;
+      writeLocalBackup(memoryDb);
+      console.log("Banco de dados carregado do Supabase Cloud com sucesso.");
+      return memoryDb;
+    }
+    if (remote === "EMPTY") {
+      const initial = readLocalBackup() || defaultDatabase();
+      memoryDb = initial;
+      writeLocalBackup(initial);
+      await pushStateToSupabase(initial);
+      console.log("Banco inicializado no Supabase Cloud.");
+      return memoryDb;
+    }
+  }
+
+  const local = readLocalBackup();
+  if (local) {
+    memoryDb = local;
+    return memoryDb;
+  }
+
+  const fresh = defaultDatabase();
+  memoryDb = fresh;
+  writeLocalBackup(fresh);
+  return memoryDb;
+}
+
+function loadDatabase() {
+  if (!memoryDb) {
+    memoryDb = readLocalBackup() || defaultDatabase();
+  }
+  return memoryDb;
+}
+
+function saveDatabase(db) {
+  memoryDb = db;
+  writeLocalBackup(db);
+  if (isSupabaseConfigured()) {
+    const snapshot = JSON.parse(JSON.stringify(db));
+    saveQueue = saveQueue
+      .then(() => pushStateToSupabase(snapshot))
+      .catch((err) => console.error("Fila Supabase erro:", err));
   }
 }
 
@@ -592,7 +731,6 @@ async function callOpenAI(db, { systemPrompt, userPrompt, temperature = 0.35 }) 
         system: enrichedSystemPrompt,
         messages: [{ role: "user", content: userPrompt }],
       };
-      // Claude Haiku 5.5 rejeita temperature/top_p/top_k com erro 400 (usa adaptive thinking)
       if (!modelId.includes("haiku-5-5")) {
         payload.temperature = temperature;
       }
@@ -686,7 +824,6 @@ async function callOpenAI(db, { systemPrompt, userPrompt, temperature = 0.35 }) 
 
 /**
  * Envio real de mensagem via WhatsApp Business Cloud API (Meta).
- * Nunca é chamado automaticamente para clientes sem aprovação da Dra. Jancieli.
  */
 async function sendWhatsAppMessage(db, { toPhone, text }) {
   const cfg = getEffectiveConfig(db);
@@ -732,12 +869,11 @@ async function sendWhatsAppMessage(db, { toPhone, text }) {
 }
 
 /**
- * Conector real do Google Calendar: sugere próximo horário livre e cria evento após aprovação.
+ * Conector real do Google Calendar.
  */
 async function suggestCalendarSlot(db) {
   const cfg = getEffectiveConfig(db);
 
-  // Calcula próximo dia útil às 10:00 ou 14:30 no fuso de Brasília
   const candidate = new Date();
   candidate.setDate(candidate.getDate() + 1);
   if (candidate.getDay() === 0) candidate.setDate(candidate.getDate() + 1);
@@ -841,12 +977,16 @@ async function createCalendarEvent(db, { summary, description, startIso, endIso 
 }
 
 /**
- * Conector real do Meta Ads: consulta campanhas/gastos e pausa anúncios caros após aprovação.
+ * Conector real do Meta Ads.
  */
 async function fetchMetaAdsCampaigns(db) {
   const cfg = getEffectiveConfig(db);
   if (!cfg.metaAdAccountId || !cfg.metaAdsToken) {
-    return { synced: false, reason: "Ad Account ID ou Access Token do Meta Ads não vinculado.", items: [] };
+    return {
+      synced: false,
+      reason: "Ad Account ID ou Access Token do Meta Ads não vinculado.",
+      items: [],
+    };
   }
 
   try {
@@ -1016,7 +1156,6 @@ async function runTrafficManagerAgent(db) {
   let queuedCuts = 0;
 
   for (const cmp of db.campaigns) {
-    // Cruza clientes com contrato fechado que vieram desse anúncio
     const matchedClients = db.clients.filter(
       (c) =>
         c.adSource &&
@@ -1187,14 +1326,18 @@ function runMorningFinanceAgent(db) {
 
   for (const tx of db.transactions) {
     const isUnpaidCollection =
-      tx.type === "cobrança" && tx.status !== "pago" && tx.status !== "aprovado_para_envio";
+      tx.type === "cobrança" &&
+      tx.status !== "pago" &&
+      tx.status !== "aprovado_para_envio";
     const isOverdue = !tx.dueDate || tx.dueDate <= today;
     const alreadyQueued = db.approvals.some(
       (a) => a.transactionId === tx.id && a.status === "pendente"
     );
 
     if (isUnpaidCollection && isOverdue && !alreadyQueued) {
-      const pixText = cfg.pixKey ? ` Chave PIX para regularização: ${cfg.pixKey}.` : "";
+      const pixText = cfg.pixKey
+        ? ` Chave PIX para regularização: ${cfg.pixKey}.`
+        : "";
       const dueText = tx.dueDate
         ? ` com vencimento em ${tx.dueDate.split("-").reverse().join("/")}`
         : "";
@@ -1211,7 +1354,9 @@ function runMorningFinanceAgent(db) {
         title: `Cobrança em atraso — ${tx.client} (${formatBRL(tx.amount)})`,
         targetContact: `${tx.client}${tx.phone ? ` (${tx.phone})` : ""}`,
         proposedAction: message,
-        payloadSummary: `Valor: ${formatBRL(tx.amount)} • Vencimento: ${tx.dueDate || "Em atraso"}`,
+        payloadSummary: `Valor: ${formatBRL(tx.amount)} • Vencimento: ${
+          tx.dueDate || "Em atraso"
+        }`,
         status: "pendente",
         createdAt: nowTimeLabel(),
         transactionId: tx.id,
@@ -1251,7 +1396,9 @@ function buildMorningBriefText(db) {
 
   if (pending.length > 0) {
     lines.push(
-      ...pending.slice(0, 5).map((p, i) => `  ${i + 1}. [${p.category}] ${p.title}`)
+      ...pending
+        .slice(0, 5)
+        .map((p, i) => `  ${i + 1}. [${p.category}] ${p.title}`)
     );
   }
 
@@ -1278,7 +1425,8 @@ async function sendMorningBriefToLawyer(db) {
     return {
       sent: false,
       text,
-      reason: "Informe o WhatsApp pessoal da Dra. Jancieli em Vincular Contas para receber o resumo automático.",
+      reason:
+        "Informe o WhatsApp pessoal da Dra. Jancieli em Vincular Contas para receber o resumo automático.",
     };
   }
   const dispatch = await sendWhatsAppMessage(db, {
@@ -1326,9 +1474,15 @@ app.get("/health", (_req, res) => {
   res.json({
     ok: true,
     firm: db.firmName,
+    database: isSupabaseConfigured()
+      ? supabaseSynced
+        ? "supabase-cloud"
+        : `supabase-erro (${supabaseLastError || "verifique tabela/chave"})`
+      : "local-temporario",
     strictApprovalMode: db.strictApprovalMode,
     whatsappConfigured: Boolean(cfg.whatsappToken && cfg.whatsappPhoneId),
-    openAiConfigured: Boolean(cfg.openAiKey),
+    aiConfigured: Boolean(cfg.aiApiKey),
+    aiProvider: cfg.aiProvider,
     calendarConfigured: Boolean(cfg.calendarToken || cfg.calendarWebhookUrl),
     metaAdsConfigured: Boolean(cfg.metaAdAccountId && cfg.metaAdsToken),
   });
@@ -1456,7 +1610,6 @@ app.post("/webhook/whatsapp", async (req, res) => {
       });
 
       if (isExistingActiveClient) {
-        // Rota automática para Agente de Atendimento & Pós-Venda IA
         const reply = await runAtendimentoAgent(db, {
           client,
           messageText: msg.text,
@@ -1481,7 +1634,6 @@ app.post("/webhook/whatsapp", async (req, res) => {
           `Mensagem de cliente ativo ${client.name} analisada pelo Atendimento IA e enviada para aprovação.`
         );
       } else {
-        // Rota automática para Agente SDR Qualificador + Agendador
         const sdr = await runSdrAgent(db, {
           messageText: msg.text,
           phone: client.phone,
@@ -1530,7 +1682,10 @@ app.post("/webhook/whatsapp", async (req, res) => {
 /* ============================================================================
    ROTAS PROTEGIDAS DO PAINEL (/api/*)
 ============================================================================ */
-app.get("/api/state", requireAuth, (_req, res) => {
+app.get("/api/state", requireAuth, async (_req, res) => {
+  if (isSupabaseConfigured() && !supabaseSynced) {
+    await initDatabase();
+  }
   const db = loadDatabase();
   return res.json(sanitizeStateForClient(db));
 });
@@ -1578,7 +1733,6 @@ app.post("/api/connections", requireAuth, (req, res) => {
 
   for (const [k, v] of Object.entries(fields)) {
     if (["label", "hasAccessToken", "hasApiKey"].includes(k)) continue;
-    // Não sobrescreve segredo real se o front mandou valor mascarado ("••••")
     if (
       ["accessToken", "apiKey"].includes(k) &&
       typeof v === "string" &&
@@ -1912,7 +2066,7 @@ app.post("/api/clients", requireAuth, async (req, res) => {
   return res.status(201).json({ ok: true, client, state: sanitizeStateForClient(db) });
 });
 
-// Atualizar etapa do cliente (ex.: marcar como "Contrato Fechado" com valor para cruzar no Tráfego)
+// Atualizar etapa do cliente
 app.patch("/api/clients/:id", requireAuth, (req, res) => {
   const db = loadDatabase();
   const client = db.clients.find((c) => c.id === req.params.id);
@@ -1934,7 +2088,7 @@ app.patch("/api/clients/:id", requireAuth, (req, res) => {
   return res.json({ ok: true, state: sanitizeStateForClient(db) });
 });
 
-// Gerar rascunho instantâneo com o Agente de Atendimento IA olhando o histórico completo
+// Gerar rascunho instantâneo com o Agente de Atendimento IA
 app.post("/api/clients/:id/ai-reply", requireAuth, async (req, res) => {
   const db = loadDatabase();
   const client = db.clients.find((c) => c.id === req.params.id);
@@ -1953,7 +2107,7 @@ app.post("/api/clients/:id/ai-reply", requireAuth, async (req, res) => {
   return res.json({ ok: true, draft, state: sanitizeStateForClient(db) });
 });
 
-// Enviar resposta do cliente para fila de aprovação (nunca dispara sem aprovação se strict estiver ON)
+// Enviar resposta do cliente para fila de aprovação
 app.post("/api/clients/:id/reply", requireAuth, async (req, res) => {
   const db = loadDatabase();
   const client = db.clients.find((c) => c.id === req.params.id);
@@ -2362,13 +2516,20 @@ app.post("/api/reset", requireAuth, (_req, res) => {
   return res.json({ ok: true, state: sanitizeStateForClient(fresh) });
 });
 
-app.listen(PORT, () => {
-  console.log(
-    `Central Jurídica API (${defaultDatabase().firmName}) rodando na porta ${PORT}`
-  );
-  console.log(
-    `Senha de acesso padrão: ${
-      process.env.ADMIN_PASSWORD ? "(definida via .env)" : "jancieli2026 (altere com ADMIN_PASSWORD no .env)"
-    }`
-  );
-});
+async function startServer() {
+  await initDatabase();
+  app.listen(PORT, () => {
+    console.log(
+      `Central Jurídica API (${defaultDatabase().firmName}) rodando na porta ${PORT}`
+    );
+    console.log(
+      `Persistência: ${
+        isSupabaseConfigured()
+          ? `Supabase Cloud (${SUPABASE_TABLE})`
+          : "Arquivo local (configure SUPABASE_URL e SUPABASE_SERVICE_ROLE_KEY para persistência permanente)"
+      }`
+    );
+  });
+}
+
+startServer();
