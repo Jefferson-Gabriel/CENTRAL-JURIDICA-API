@@ -4,6 +4,381 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 
+const app = express();
+const PORT = Number(process.env.PORT) || 3001;
+const TIMEZONE = "America/Sao_Paulo";
+const ADMIN_PASSWORD = String(process.env.ADMIN_PASSWORD || "jancieli2026");
+const TOKEN_SECRET =
+  String(process.env.TOKEN_SECRET || "").trim() ||
+  crypto
+    .createHash("sha256")
+    .update(`${ADMIN_PASSWORD}_central_juridica_jancieli_v1`)
+    .digest("hex");
+const DATA_FILE = path.join(process.cwd(), "central-juridica-db.json");
+
+// Configuração do Supabase Cloud (persistência permanente)
+const SUPABASE_URL = String(process.env.SUPABASE_URL || "")
+  .trim()
+  .replace(/\/+$/, "");
+const SUPABASE_KEY = String(
+  process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    process.env.SUPABASE_ANON_KEY ||
+    process.env.SUPABASE_KEY ||
+    ""
+).trim();
+const SUPABASE_TABLE = String(
+  process.env.SUPABASE_TABLE || "central_juridica_state"
+).trim();
+const SUPABASE_ROW_ID = String(
+  process.env.SUPABASE_ROW_ID || "jancieli_main"
+).trim();
+
+function isSupabaseConfigured() {
+  return Boolean(SUPABASE_URL && SUPABASE_KEY);
+}
+
+function buildSupabaseHeaders(extra = {}) {
+  return {
+    apikey: SUPABASE_KEY,
+    Authorization: `Bearer ${SUPABASE_KEY}`,
+    ...extra,
+  };
+}
+
+app.use(cors());
+app.use(
+  express.json({
+    limit: "4mb",
+    verify: (req, _res, buf) => {
+      req.rawBody = buf;
+    },
+  })
+);
+
+/* ============================================================================
+   UTILITÁRIOS DE DATA, MOEDA, TELEFONE E SEGURANÇA (AUTENTICAÇÃO)
+============================================================================ */
+
+function normalizePhone(raw) {
+  return String(raw || "").replace(/\D/g, "");
+}
+
+function formatBRL(value) {
+  const num = Number(value) || 0;
+  return num.toLocaleString("pt-BR", {
+    style: "currency",
+    currency: "BRL",
+  });
+}
+
+function nowTimeLabel() {
+  try {
+    return new Date().toLocaleTimeString("pt-BR", {
+      timeZone: TIMEZONE,
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  } catch {
+    return "Agora";
+  }
+}
+
+function nowDateTimeLabel() {
+  try {
+    return new Date().toLocaleString("pt-BR", {
+      timeZone: TIMEZONE,
+      day: "2-digit",
+      month: "2-digit",
+      year: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  } catch {
+    return nowTimeLabel();
+  }
+}
+
+function todayIsoBrazil() {
+  try {
+    const parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: TIMEZONE,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).formatToParts(new Date());
+    const y = parts.find((p) => p.type === "year")?.value || "2026";
+    const m = parts.find((p) => p.type === "month")?.value || "01";
+    const d = parts.find((p) => p.type === "day")?.value || "01";
+    return `${y}-${m}-${d}`;
+  } catch {
+    return new Date().toISOString().slice(0, 10);
+  }
+}
+
+function currentHourBrazil() {
+  try {
+    const str = new Intl.DateTimeFormat("en-GB", {
+      timeZone: TIMEZONE,
+      hour: "2-digit",
+      hour12: false,
+    }).format(new Date());
+    return Number(str) || 0;
+  } catch {
+    return new Date().getHours();
+  }
+}
+
+function daysBetweenIso(isoA, isoB) {
+  try {
+    const a = new Date(`${String(isoA).slice(0, 10)}T12:00:00Z`).getTime();
+    const b = new Date(`${String(isoB).slice(0, 10)}T12:00:00Z`).getTime();
+    if (Number.isNaN(a) || Number.isNaN(b)) return 0;
+    return Math.max(0, Math.floor((b - a) / (1000 * 60 * 60 * 24)));
+  } catch {
+    return 0;
+  }
+}
+
+function maskSecret(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  if (s.length <= 8) return "••••••••";
+  return `${s.slice(0, 4)}••••${s.slice(-4)}`;
+}
+
+function createAuthToken() {
+  const payload = Buffer.from(
+    JSON.stringify({
+      sub: "jancieli",
+      iat: Date.now(),
+      exp: Date.now() + 30 * 24 * 60 * 60 * 1000,
+    })
+  ).toString("base64url");
+  const sig = crypto
+    .createHmac("sha256", TOKEN_SECRET)
+    .update(payload)
+    .digest("base64url");
+  return `${payload}.${sig}`;
+}
+
+function verifyAuthToken(token) {
+  try {
+    const parts = String(token || "").split(".");
+    if (parts.length !== 2) return false;
+    const [payload, sig] = parts;
+    const expected = crypto
+      .createHmac("sha256", TOKEN_SECRET)
+      .update(payload)
+      .digest("base64url");
+    const sigBuf = Buffer.from(sig);
+    const expBuf = Buffer.from(expected);
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+      return false;
+    }
+    const decoded = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+    return Boolean(decoded?.exp && decoded.exp > Date.now());
+  } catch {
+    return false;
+  }
+}
+
+function requireAuth(req, res, next) {
+  const authHeader = String(req.headers.authorization || "");
+  const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+  if (!token || !verifyAuthToken(token)) {
+    return res.status(401).json({ ok: false, error: "Não autenticado ou sessão expirada." });
+  }
+  return next();
+}
+
+/* ============================================================================
+   ESTRUTURA PADRÃO DO BANCO DE DADOS E HIDRATAÇÃO SEGURA
+============================================================================ */
+
+function defaultDatabase() {
+  return {
+    firmName: "Jancieli Conhaqui Advocacia",
+    lawyerName: "Dra. Jancieli Conhaqui",
+    architecture: "custom",
+    size: "small",
+    whatsappCurrent: "business",
+    strictApprovalMode: true,
+    lastMorningAutomationDate: null,
+    settings: {
+      morningBriefHour: 8,
+      maxCostPerContract: 500,
+      postSaleDays: 5,
+      firmTrainingPrompt: "",
+    },
+    connections: {
+      whatsappBusinessApi: {
+        connected: false,
+        label: "WhatsApp Business + Meta Cloud API",
+        phoneNumberId: "",
+        accessToken: "",
+        verifyToken: "jc_advocacia_verify",
+        appSecret: "",
+        lawyerPersonalWhatsApp: "",
+        lastSync: "Aguardando vínculo",
+      },
+      googleCalendar: {
+        connected: false,
+        label: "Agenda da Dra. Jancieli (Google Calendar)",
+        calendarId: "primary",
+        accessToken: "",
+        webhookUrl: "",
+        lastSync: "Aguardando vínculo",
+      },
+      financeiroPix: {
+        connected: false,
+        label: "Financeiro / Cobrança / PIX",
+        endpointUrl: "",
+        pixKeyHint: "",
+        apiKey: "",
+        lastSync: "Aguardando vínculo",
+      },
+      adsMeta: {
+        connected: false,
+        label: "Meta Ads & Social Media",
+        adAccountId: "",
+        accessToken: "",
+        webhookUrl: "",
+        lastSync: "Aguardando vínculo",
+      },
+      openai: {
+        connected: false,
+        label: "Motor de IA (Claude / APInex / Gemini / Groq / OpenAI)",
+        provider: "claude",
+        apiKey: "",
+        model: "claude-haiku-5-5",
+        lastSync: "Aguardando vínculo",
+      },
+    },
+    morningCashCheck: {
+      done: false,
+      date: null,
+      checkedAt: null,
+      openingBalance: 0,
+      notes: "",
+    },
+    approvals: [],
+    routines: [],
+    clients: [],
+    campaigns: [],
+    carousels: [],
+    transactions: [],
+    processAnalyses: [],
+    processedMessageIds: [],
+    agents: [
+      {
+        id: "ag-sdr",
+        name: "SDR de IA (Qualificador + Agendador)",
+        role: "Qualifica leads que chegam no WhatsApp, identifica área e urgência e propõe horário na agenda para aprovação.",
+        requiresApproval: true,
+        active: true,
+        rule: "Qualificar área do direito, urgência e resumo; propor horário livre na agenda e enviar para aprovação antes de confirmar.",
+      },
+      {
+        id: "ag-trafego",
+        name: "Gestor de Tráfego IA",
+        role: "Cruza cada contrato/venda fechado com o anúncio de origem e aponta anúncios com custo elevado para corte.",
+        requiresApproval: true,
+        active: true,
+        rule: "Cruzar origem do lead com contratos fechados; submeter cortes ou pausas de anúncios caros à aprovação da Dra. Jancieli.",
+      },
+      {
+        id: "ag-social",
+        name: "Social Media IA",
+        role: "Cria roteiros de carrosséis educativos de 6 slides alinhados ao Provimento 205/2021 da OAB para aprovação.",
+        requiresApproval: true,
+        active: true,
+        rule: "Produzir conteúdo meramente informativo, sem mercantilização ou promessa de ganho, submetendo à aprovação antes de publicar.",
+      },
+      {
+        id: "ag-financeiro",
+        name: "Financeiro IA (Caixa do Dia + Cobrança)",
+        role: "Confere o caixa toda manhã e prepara mensagens cordiais de cobrança com PIX para parcelas em atraso.",
+        requiresApproval: true,
+        active: true,
+        rule: "Conferir o caixa matinal e preparar cobranças de atrasados apenas para aprovação prévia antes do envio.",
+      },
+      {
+        id: "ag-atendimento",
+        name: "Atendimento & Pós-Venda IA",
+        role: "Exibe o histórico completo do cliente na tela, sugere respostas na hora e acompanha o pós-venda.",
+        requiresApproval: true,
+        active: true,
+        rule: "Responder clientes ativos com base no histórico completo e rodar pós-venda no prazo configurado, sempre com aprovação quando ativa.",
+      },
+      {
+        id: "ag-pessoal",
+        name: "Assistente Pessoal",
+        role: "Organiza agenda, rotinas do dia e envia o Resumo da Manhã no WhatsApp da Dra. Jancieli.",
+        requiresApproval: true,
+        active: true,
+        rule: "Consolidar resumo matinal com caixa, rotinas, o que andou e o que aguarda aprovação da Dra. Jancieli Conhaqui.",
+      },
+    ],
+    activityLog: [],
+  };
+}
+
+function hydrateDatabase(raw) {
+  const base = defaultDatabase();
+  if (!raw || typeof raw !== "object") return base;
+  return {
+    ...base,
+    ...raw,
+    settings: {
+      ...base.settings,
+      ...(raw.settings || {}),
+    },
+    connections: {
+      whatsappBusinessApi: {
+        ...base.connections.whatsappBusinessApi,
+        ...(raw.connections?.whatsappBusinessApi || {}),
+      },
+      googleCalendar: {
+        ...base.connections.googleCalendar,
+        ...(raw.connections?.googleCalendar || {}),
+      },
+      financeiroPix: {
+        ...base.connections.financeiroPix,
+        ...(raw.connections?.financeiroPix || {}),
+      },
+      adsMeta: {
+        ...base.connections.adsMeta,
+        ...(raw.connections?.adsMeta || {}),
+      },
+      openai: {
+        ...base.connections.openai,
+        ...(raw.connections?.openai || {}),
+      },
+    },
+    morningCashCheck: {
+      ...base.morningCashCheck,
+      ...(raw.morningCashCheck || {}),
+    },
+    approvals: Array.isArray(raw.approvals) ? raw.approvals : [],
+    routines: Array.isArray(raw.routines) ? raw.routines : [],
+    clients: Array.isArray(raw.clients) ? raw.clients : [],
+    campaigns: Array.isArray(raw.campaigns) ? raw.campaigns : [],
+    carousels: Array.isArray(raw.carousels) ? raw.carousels : [],
+    transactions: Array.isArray(raw.transactions) ? raw.transactions : [],
+    processAnalyses: Array.isArray(raw.processAnalyses) ? raw.processAnalyses : [],
+    processedMessageIds: Array.isArray(raw.processedMessageIds)
+      ? raw.processedMessageIds
+      : [],
+    agents:
+      Array.isArray(raw.agents) && raw.agents.length > 0 ? raw.agents : base.agents,
+    activityLog: Array.isArray(raw.activityLog) ? raw.activityLog : [],
+  };
+}
+
+/* ============================================================================
+   VALIDAÇÃO RIGOROSA DE COERÊNCIA E TESTE REAL DE CREDENCIAIS
+============================================================================ */
+
 /**
  * Valida URLs HTTPS reais (rejeita textos aleatórios ou domínios sem formato válido).
  */
@@ -317,9 +692,6 @@ function validateConnectionCoherence(key, conn = {}) {
   return { ok: false, error: "Tipo de integração desconhecido." };
 }
 
-/**
- * Valida se os campos obrigatórios de cada integração foram preenchidos com coerência.
- */
 function hasRequiredConnectionFields(key, conn = {}) {
   return validateConnectionCoherence(key, conn).ok;
 }
@@ -509,9 +881,10 @@ async function verifyConnectionLive(db, key, candidateConn) {
   return { ok: false, message: "Conexão não encontrada." };
 }
 
-/**
- * Camada de Persistência Híbrida (Memória + Supabase Cloud + Backup JSON local).
- */
+/* ============================================================================
+   CAMADA DE PERSISTÊNCIA HÍBRIDA (MEMÓRIA + SUPABASE CLOUD + BACKUP JSON)
+============================================================================ */
+
 let memoryDb = null;
 let supabaseSynced = false;
 let supabaseLastError = "";
@@ -579,9 +952,7 @@ async function pushStateToSupabase(snapshotObj) {
     return false;
   }
   try {
-    const url = `${SUPABASE_URL}/rest/v1/${encodeURIComponent(
-      SUPABASE_TABLE
-    )}`;
+    const url = `${SUPABASE_URL}/rest/v1/${encodeURIComponent(SUPABASE_TABLE)}`;
     const resp = await fetch(url, {
       method: "POST",
       headers: buildSupabaseHeaders({
@@ -767,7 +1138,8 @@ function getEffectiveConfig(db) {
     process.env.OPENAI_API_KEY ||
     "";
 
-  const selectedProvider = db.connections.openai.provider || process.env.AI_PROVIDER || "";
+  const selectedProvider =
+    db.connections.openai.provider || process.env.AI_PROVIDER || "";
 
   const resolvedProvider = (() => {
     if (effectiveKey.startsWith("sk-ant-")) return "claude";
@@ -2231,7 +2603,7 @@ app.patch("/api/settings", requireAuth, (req, res) => {
 });
 
 // Salvar credenciais/vínculos enviados pelo modal "Vincular Contas"
-// Agora EXIGE validação de coerência + teste real na API externa antes de vincular!
+// EXIGE validação de coerência + teste real na API externa antes de vincular!
 app.post("/api/connections", requireAuth, async (req, res) => {
   const db = loadDatabase();
   const { key, fields } = req.body || {};
@@ -2350,6 +2722,176 @@ app.post("/api/connections/:key/test", requireAuth, async (req, res) => {
   return res.json({
     ok: true,
     message: verification.message,
+    state: sanitizeStateForClient(db),
+  });
+});
+
+/* ============================================================================
+   ANALISADOR ECONÔMICO DE PROCESSOS PDF (200 A 400+ PÁGINAS — MAP-REDUCE + RAG)
+============================================================================ */
+
+// Etapa 1 (Map): extrai fatos jurídicos essenciais de um bloco limpo (~26 KB)
+app.post("/api/process/analyze-chunk", requireAuth, async (req, res) => {
+  const db = loadDatabase();
+  const {
+    fileName,
+    chunkIndex,
+    totalChunks,
+    pageRange,
+    text,
+    focusArea,
+    customInstruction,
+  } = req.body || {};
+
+  const cleanText = String(text || "").trim();
+  if (!cleanText) {
+    return res.status(400).json({ ok: false, error: "Bloco de texto vazio." });
+  }
+
+  const systemPrompt = `Você é o Analista Processual Sênior do escritório Jancieli Conhaqui Advocacia.
+Você está analisando o bloco ${chunkIndex || 1} de ${totalChunks || 1} (páginas ${
+    pageRange || "?"
+  }) do processo "${fileName || "Processo.pdf"}".
+Foco solicitado: ${focusArea || "Análise Jurídica Completa"}.
+${customInstruction ? `Instrução específica da advogada: ${customInstruction}` : ""}
+
+REGRAS DE ECONOMIA E PRECISÃO:
+- Extraia em tópicos objetivos e densos APENAS o que tem relevância jurídica neste trecho: número do processo, juízo/vara, partes, advogados, datas marcantes, valores, pedidos principais, teses de defesa, provas/laudos/depoimentos, decisões/despachos/sentenças/acórdãos, prazos e nulidades ou prescrição.
+- SEMPRE cite o número da página entre colchetes [p. X] ao lado de cada fato importante.
+- Ignore burocracias sem valor (assinaturas digitais, juntadas vazias, custas simples).
+- Seja fiel aos autos: nunca invente dado que não conste no texto.`;
+
+  const ai = await callAiWithUsage(db, {
+    systemPrompt,
+    userPrompt: cleanText.slice(0, 32000),
+    temperature: 0.15,
+    maxTokens: 1100,
+  });
+
+  if (!ai.ok) {
+    return res.status(ai.status || 502).json({
+      ok: false,
+      retryable: Boolean(ai.retryable),
+      error: ai.error || "Falha ao analisar bloco do processo.",
+    });
+  }
+
+  return res.json({
+    ok: true,
+    summary: ai.text,
+    provider: ai.provider,
+    model: ai.model,
+    usage: {
+      inputTokens: ai.inputTokens || 0,
+      outputTokens: ai.outputTokens || 0,
+    },
+  });
+});
+
+// Etapa 2 (Reduce): consolida todos os blocos em um Dossiê Jurídico completo e compacto
+app.post("/api/process/consolidate", requireAuth, async (req, res) => {
+  const db = loadDatabase();
+  const {
+    fileName,
+    totalPages,
+    analyzedPages,
+    scannedPages,
+    mode,
+    focusArea,
+    customInstruction,
+    chunkSummaries,
+    tokenStats,
+  } = req.body || {};
+
+  const summaries = Array.isArray(chunkSummaries) ? chunkSummaries : [];
+  if (summaries.length === 0) {
+    return res
+      .status(400)
+      .json({ ok: false, error: "Nenhum resumo de bloco recebido para consolidação." });
+  }
+
+  const combinedBlocks = summaries
+    .map(
+      (c, i) =>
+        `=== BLOCO ${i + 1} (Páginas ${c.pageRange || "?"}) ===\n${String(
+          c.summary || ""
+        )}`
+    )
+    .join("\n\n")
+    .slice(0, 60000);
+
+  const systemPrompt = `Você é o Advogado Parecerista Sênior da Dra. Jancieli Conhaqui Advocacia.
+Consolide os extratos abaixo do processo "${fileName || "Processo.pdf"}" (${
+    analyzedPages || 0
+  } de ${totalPages || 0} páginas analisadas) em um DOSSIÊ JURÍDICO EXECUTIVO claro, estruturado e pronto para atuação estratégica.
+Foco: ${focusArea || "Análise Jurídica Completa"}.
+${customInstruction ? `Instrução específica da Dra. Jancieli: ${customInstruction}` : ""}
+
+ESTRUTURA OBRIGATÓRIA DO DOSSIÊ:
+1. FICHA DO PROCESSO (Número, Vara/Tribunal, Classe, Partes, Valor da Causa, Fase Atual).
+2. SÍNTESE CRONOLÓGICA DOS FATOS E ANDAMENTOS (com referências [p. X]).
+3. PEDIDOS DO AUTOR x TESES DA DEFESA (principais controvérsias).
+4. PROVAS, LAUDOS, AUDIÊNCIAS E DECISÕES RELEVANTES (sentença/acórdão/tutelas com [p. X]).
+5. PONTOS CRÍTICOS, RISCOS, PRESCRIÇÃO/DECADÊNCIA E PRAZOS.
+6. PRÓXIMOS PASSOS ESTRATÉGICOS RECOMENDADOS PARA A DRA. JANCIELI.
+
+Seja rigoroso com as referências de página [p. X] e nunca invente informações ausentes nos extratos.`;
+
+  const ai = await callAiWithUsage(db, {
+    systemPrompt,
+    userPrompt: combinedBlocks,
+    temperature: 0.2,
+    maxTokens: 2600,
+  });
+
+  if (!ai.ok) {
+    return res.status(ai.status || 502).json({
+      ok: false,
+      retryable: Boolean(ai.retryable),
+      error: ai.error || "Falha ao consolidar dossiê do processo.",
+    });
+  }
+
+  const totalInputTokens =
+    Number(tokenStats?.inputTokens || 0) + Number(ai.inputTokens || 0);
+  const totalOutputTokens =
+    Number(tokenStats?.outputTokens || 0) + Number(ai.outputTokens || 0);
+
+  const record = {
+    id: `proc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    fileName: String(fileName || "Processo.pdf"),
+    createdAt: nowDateTimeLabel(),
+    totalPages: Number(totalPages || 0),
+    analyzedPages: Number(analyzedPages || 0),
+    scannedPages: Number(scannedPages || 0),
+    mode: mode === "full" ? "full" : "economy",
+    focusArea: String(focusArea || "Análise Jurídica Completa"),
+    analysis: ai.text,
+    provider: ai.provider,
+    model: ai.model,
+    inputTokens: totalInputTokens,
+    outputTokens: totalOutputTokens,
+    charsSavedPct: Number(tokenStats?.charsSavedPct || 0),
+    qaHistory: [],
+  };
+
+  if (!Array.isArray(db.processAnalyses)) db.processAnalyses = [];
+  db.processAnalyses.unshift(record);
+  if (db.processAnalyses.length > 40) {
+    db.processAnalyses = db.processAnalyses.slice(0, 40);
+  }
+
+  addLog(
+    db,
+    `Processo analisado pela IA: "${record.fileName}" (${record.analyzedPages}/${record.totalPages} págs • ${
+      totalInputTokens + totalOutputTokens
+    } tokens).`
+  );
+  saveDatabase(db);
+
+  return res.status(201).json({
+    ok: true,
+    record,
     state: sanitizeStateForClient(db),
   });
 });
