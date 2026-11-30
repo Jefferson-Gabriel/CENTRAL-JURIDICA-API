@@ -61,7 +61,10 @@ const SUPABASE_URL = String(process.env.SUPABASE_URL || "")
   .trim()
   .replace(/\/+$/, "");
 const SUPABASE_SERVICE_ROLE_KEY = String(
-  process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_KEY || ""
+  process.env.SUPABASE_SECRET_KEY ||
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    process.env.SUPABASE_KEY ||
+    ""
 ).trim();
 const SUPABASE_TABLE = String(
   process.env.SUPABASE_TABLE || "central_juridica_state"
@@ -72,6 +75,18 @@ const SUPABASE_ROW_ID = String(
 
 function isSupabaseConfigured() {
   return Boolean(SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY);
+}
+
+function buildSupabaseHeaders(extraHeaders = {}) {
+  const headers = {
+    apikey: SUPABASE_SERVICE_ROLE_KEY,
+    ...extraHeaders,
+  };
+  // As chaves novas (sb_secret_...) não são JWT e devem ir apenas no header apikey
+  if (!SUPABASE_SERVICE_ROLE_KEY.startsWith("sb_secret_")) {
+    headers.Authorization = `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`;
+  }
+  return headers;
 }
 
 /**
@@ -441,15 +456,17 @@ function readLocalBackup() {
 
 async function fetchStateFromSupabase() {
   if (!isSupabaseConfigured()) return null;
+  if (!/^https?:\/\//i.test(SUPABASE_URL)) {
+    supabaseLastError =
+      "SUPABASE_URL inválida: cole a URL https://xxxx.supabase.co (e não a chave sb_publishable_)";
+    return null;
+  }
   try {
     const url = `${SUPABASE_URL}/rest/v1/${encodeURIComponent(
       SUPABASE_TABLE
     )}?id=eq.${encodeURIComponent(SUPABASE_ROW_ID)}&select=data`;
     const resp = await fetch(url, {
-      headers: {
-        apikey: SUPABASE_SERVICE_ROLE_KEY,
-        Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
-      },
+      headers: buildSupabaseHeaders(),
     });
     if (!resp.ok) {
       const errTxt = await resp.text().catch(() => "");
@@ -473,16 +490,21 @@ async function fetchStateFromSupabase() {
 
 async function pushStateToSupabase(snapshotObj) {
   if (!isSupabaseConfigured()) return false;
+  if (!/^https?:\/\//i.test(SUPABASE_URL)) {
+    supabaseLastError =
+      "SUPABASE_URL inválida: cole a URL https://xxxx.supabase.co (e não a chave sb_publishable_)";
+    return false;
+  }
   try {
-    const url = `${SUPABASE_URL}/rest/v1/${encodeURIComponent(SUPABASE_TABLE)}`;
+    const url = `${SUPABASE_URL}/rest/v1/${encodeURIComponent(
+      SUPABASE_TABLE
+    )}`;
     const resp = await fetch(url, {
       method: "POST",
-      headers: {
+      headers: buildSupabaseHeaders({
         "Content-Type": "application/json",
-        apikey: SUPABASE_SERVICE_ROLE_KEY,
-        Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
         Prefer: "resolution=merge-duplicates,return=minimal",
-      },
+      }),
       body: JSON.stringify({
         id: SUPABASE_ROW_ID,
         data: snapshotObj,
