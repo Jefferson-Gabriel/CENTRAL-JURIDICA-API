@@ -5,512 +5,508 @@ import path from "node:path";
 import crypto from "node:crypto";
 
 /**
- * Carregador leve de arquivo .env (sem exigir dependências extras além de express e cors).
+ * Valida URLs HTTPS reais (rejeita textos aleatórios ou domínios sem formato válido).
  */
-function loadLocalEnv() {
+function isValidHttpsUrl(raw) {
   try {
-    const envPath = path.resolve(process.cwd(), ".env");
-    if (!fs.existsSync(envPath)) return;
-    const lines = fs.readFileSync(envPath, "utf8").split(/\r?\n/);
-    for (const rawLine of lines) {
-      const line = rawLine.trim();
-      if (!line || line.startsWith("#")) continue;
-      const eqIdx = line.indexOf("=");
-      if (eqIdx === -1) continue;
-      const key = line.slice(0, eqIdx).trim();
-      let val = line.slice(eqIdx + 1).trim();
-      if (
-        (val.startsWith('"') && val.endsWith('"')) ||
-        (val.startsWith("'") && val.endsWith("'"))
-      ) {
-        val = val.slice(1, -1);
-      }
-      if (key && !(key in process.env)) {
-        process.env[key] = val;
+    const s = String(raw || "").trim();
+    if (!s || /\s/.test(s)) return false;
+    const u = new URL(s);
+    if (u.protocol !== "https:") return false;
+    if (!u.hostname || !u.hostname.includes(".")) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Valida dígito verificador de CPF brasileiro (11 dígitos).
+ */
+function isValidCpf(rawDigits) {
+  const cpf = String(rawDigits || "").replace(/\D/g, "");
+  if (cpf.length !== 11 || /^(\d)\1{10}$/.test(cpf)) return false;
+  let sum = 0;
+  for (let i = 0; i < 9; i++) sum += Number(cpf[i]) * (10 - i);
+  let d1 = (sum * 10) % 11;
+  if (d1 === 10) d1 = 0;
+  if (d1 !== Number(cpf[9])) return false;
+  sum = 0;
+  for (let i = 0; i < 10; i++) sum += Number(cpf[i]) * (11 - i);
+  let d2 = (sum * 10) % 11;
+  if (d2 === 10) d2 = 0;
+  return d2 === Number(cpf[10]);
+}
+
+/**
+ * Valida dígito verificador de CNPJ brasileiro (14 dígitos).
+ */
+function isValidCnpj(rawDigits) {
+  const cnpj = String(rawDigits || "").replace(/\D/g, "");
+  if (cnpj.length !== 14 || /^(\d)\1{13}$/.test(cnpj)) return false;
+  const calc = (base, weights) => {
+    const sum = weights.reduce((acc, w, idx) => acc + Number(base[idx]) * w, 0);
+    const rem = sum % 11;
+    return rem < 2 ? 0 : 11 - rem;
+  };
+  const d1 = calc(cnpj, [5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2]);
+  if (d1 !== Number(cnpj[12])) return false;
+  const d2 = calc(cnpj, [6, 5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2]);
+  return d2 === Number(cnpj[13]);
+}
+
+/**
+ * Valida se uma Chave PIX segue um dos 5 formatos oficiais do Banco Central:
+ * CPF válido, CNPJ válido, E-mail válido, Telefone (+55/DDD) ou Chave Aleatória (UUID).
+ */
+function validatePixKeyFormat(raw) {
+  const val = String(raw || "").trim();
+  if (!val) return { ok: false, error: "Chave PIX vazia." };
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(val)) {
+    return { ok: true, type: "Chave Aleatória (EVP)" };
+  }
+  if (/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(val)) {
+    return { ok: true, type: "E-mail" };
+  }
+  const onlyDigits = val.replace(/\D/g, "");
+  if (/^[\d.\-\/]+$/.test(val)) {
+    if (onlyDigits.length === 11 && isValidCpf(onlyDigits)) {
+      return { ok: true, type: "CPF" };
+    }
+    if (onlyDigits.length === 14 && isValidCnpj(onlyDigits)) {
+      return { ok: true, type: "CNPJ" };
+    }
+  }
+  if (
+    /^\+?[\d\s()\-]+$/.test(val) &&
+    ((onlyDigits.length === 13 && onlyDigits.startsWith("55")) ||
+      (onlyDigits.length === 11 && /^[1-9]{2}9\d{8}$/.test(onlyDigits)))
+  ) {
+    return { ok: true, type: "Telefone" };
+  }
+  return {
+    ok: false,
+    error:
+      "Chave PIX incoerente. Informe um CPF válido, CNPJ válido, E-mail, Celular com DDD (+55...) ou Chave Aleatória (UUID).",
+  };
+}
+
+/**
+ * Verifica a coerência e o formato mínimo real das credenciais de cada integração.
+ */
+function validateConnectionCoherence(key, conn = {}) {
+  if (key === "whatsappBusinessApi") {
+    const phoneId = String(conn.phoneNumberId || "").trim();
+    const token = String(
+      conn.accessToken || process.env.WHATSAPP_ACCESS_TOKEN || ""
+    ).trim();
+    const verifyToken = String(conn.verifyToken || "").trim();
+    const lawyerPhone = String(conn.lawyerPersonalWhatsApp || "").trim();
+
+    if (!/^\d{10,25}$/.test(phoneId)) {
+      return {
+        ok: false,
+        error:
+          "Phone Number ID inválido: deve conter apenas números (10 a 25 dígitos fornecidos pela Meta).",
+      };
+    }
+    if (token.length < 30 || /\s/.test(token)) {
+      return {
+        ok: false,
+        error:
+          "Access Token da Meta inválido: cole o token real (mínimo 30 caracteres, sem espaços).",
+      };
+    }
+    if (verifyToken.length < 4 || /\s/.test(verifyToken)) {
+      return {
+        ok: false,
+        error: "Verify Token inválido (mínimo 4 caracteres, sem espaços).",
+      };
+    }
+    if (lawyerPhone) {
+      const digits = normalizePhone(lawyerPhone);
+      if (digits.length < 10 || digits.length > 15) {
+        return {
+          ok: false,
+          error:
+            "WhatsApp pessoal da Dra. Jancieli inválido: informe com DDI e DDD (ex.: 5541999999999).",
+        };
       }
     }
-  } catch (err) {
-    console.warn("Aviso ao ler .env:", err?.message || err);
+    return { ok: true };
   }
-}
 
-loadLocalEnv();
+  if (key === "openai") {
+    const apiKey = String(
+      conn.apiKey ||
+        process.env.ANTHROPIC_API_KEY ||
+        process.env.CLAUDE_API_KEY ||
+        process.env.APINEX_API_KEY ||
+        process.env.GEMINI_API_KEY ||
+        process.env.GROQ_API_KEY ||
+        process.env.OPENAI_API_KEY ||
+        ""
+    ).trim();
+    const provider = String(conn.provider || "").trim().toLowerCase();
+    const model = String(conn.model || "").trim();
 
-const app = express();
-app.use(cors());
-// Captura o rawBody para validação opcional de assinatura X-Hub-Signature-256 da Meta
-app.use(
-  express.json({
-    limit: "4mb",
-    verify: (req, _res, buf) => {
-      req.rawBody = buf;
-    },
-  })
-);
+    if (!apiKey || /\s/.test(apiKey)) {
+      return {
+        ok: false,
+        error: "Cole uma chave de API real sem espaços.",
+      };
+    }
+    if (model.length < 3 || /\s/.test(model)) {
+      return {
+        ok: false,
+        error: "Informe um nome de modelo válido (sem espaços).",
+      };
+    }
 
-/**
- * Configurações gerais via variáveis de ambiente (ou salvos pelo painel).
- */
-const PORT = Number(process.env.PORT || 3001);
-const TIMEZONE = process.env.TZ_REGION || "America/Sao_Paulo";
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || "jancieli2026";
-const AUTH_SECRET =
-  process.env.AUTH_SECRET ||
-  crypto.createHash("sha256").update(`jc-adv-${ADMIN_PASSWORD}`).digest("hex");
-const DATA_FILE = path.resolve(
-  process.cwd(),
-  process.env.DATA_FILE_PATH || "central-juridica-db.json"
-);
-
-/**
- * Configuração do Banco de Dados Permanente (Supabase REST API over HTTPS).
- */
-const SUPABASE_URL = String(process.env.SUPABASE_URL || "")
-  .trim()
-  .replace(/\/+$/, "");
-const SUPABASE_SERVICE_ROLE_KEY = String(
-  process.env.SUPABASE_SECRET_KEY ||
-    process.env.SUPABASE_SERVICE_ROLE_KEY ||
-    process.env.SUPABASE_KEY ||
-    ""
-).trim();
-const SUPABASE_TABLE = String(
-  process.env.SUPABASE_TABLE || "central_juridica_state"
-).trim();
-const SUPABASE_ROW_ID = String(
-  process.env.SUPABASE_ROW_ID || "jancieli_main"
-).trim();
-
-function isSupabaseConfigured() {
-  return Boolean(SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY);
-}
-
-function buildSupabaseHeaders(extraHeaders = {}) {
-  const headers = {
-    apikey: SUPABASE_SERVICE_ROLE_KEY,
-    ...extraHeaders,
-  };
-  if (!SUPABASE_SERVICE_ROLE_KEY.startsWith("sb_secret_")) {
-    headers.Authorization = `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`;
+    if (provider === "claude") {
+      if (!apiKey.startsWith("sk-ant-") || apiKey.length < 25) {
+        return {
+          ok: false,
+          error:
+            "Chave do Claude (Anthropic) incoerente: chaves oficiais começam com 'sk-ant-' e têm mais de 25 caracteres.",
+        };
+      }
+    } else if (provider === "apinex") {
+      if (!apiKey.startsWith("sk-") || apiKey.length < 20) {
+        return {
+          ok: false,
+          error:
+            "Chave do APInex incoerente: chaves reais do APInex começam com 'sk-apx-' (ou 'sk-') e têm pelo menos 20 caracteres.",
+        };
+      }
+    } else if (provider === "gemini") {
+      if (!apiKey.startsWith("AIza") || apiKey.length < 30) {
+        return {
+          ok: false,
+          error:
+            "Chave do Google Gemini incoerente: chaves do Google AI Studio começam com 'AIza' e têm cerca de 39 caracteres.",
+        };
+      }
+    } else if (provider === "groq") {
+      if (!apiKey.startsWith("gsk_") || apiKey.length < 30) {
+        return {
+          ok: false,
+          error:
+            "Chave do Groq incoerente: chaves reais começam com 'gsk_' e têm mais de 30 caracteres.",
+        };
+      }
+    } else if (provider === "openai") {
+      if (
+        !apiKey.startsWith("sk-") ||
+        apiKey.startsWith("sk-ant-") ||
+        apiKey.startsWith("sk-apx-") ||
+        apiKey.length < 20
+      ) {
+        return {
+          ok: false,
+          error:
+            "Chave da OpenAI incoerente: chaves reais começam com 'sk-' e têm pelo menos 20 caracteres.",
+        };
+      }
+    } else if (apiKey.length < 20) {
+      return {
+        ok: false,
+        error: "Chave de API muito curta ou em formato inválido.",
+      };
+    }
+    return { ok: true };
   }
-  return headers;
-}
 
-/**
- * Helpers de data/hora no fuso do Brasil (America/Sao_Paulo).
- */
-function nowTimeLabel() {
-  try {
-    return new Date().toLocaleTimeString("pt-BR", {
-      timeZone: TIMEZONE,
-      hour: "2-digit",
-      minute: "2-digit",
-    });
-  } catch {
-    return "Agora";
+  if (key === "googleCalendar") {
+    const calendarId = String(conn.calendarId || "").trim();
+    const token = String(
+      conn.accessToken || process.env.GOOGLE_CALENDAR_ACCESS_TOKEN || ""
+    ).trim();
+    const webhookUrl = String(
+      conn.webhookUrl || process.env.GOOGLE_CALENDAR_WEBHOOK_URL || ""
+    ).trim();
+
+    const validCalendarId =
+      calendarId === "primary" ||
+      /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(calendarId);
+    if (!validCalendarId) {
+      return {
+        ok: false,
+        error:
+          "Calendar ID inválido: use 'primary' ou o e-mail/ID completo da agenda Google.",
+      };
+    }
+    if (!token && !webhookUrl) {
+      return {
+        ok: false,
+        error:
+          "Informe o Google OAuth Access Token ou uma URL HTTPS de Webhook da Agenda.",
+      };
+    }
+    if (token && (token.length < 25 || /\s/.test(token))) {
+      return {
+        ok: false,
+        error:
+          "Google Access Token inválido (mínimo 25 caracteres, sem espaços).",
+      };
+    }
+    if (webhookUrl && !isValidHttpsUrl(webhookUrl)) {
+      return {
+        ok: false,
+        error: "URL de Webhook da Agenda inválida: use um endereço completo https://...",
+      };
+    }
+    return { ok: true };
   }
-}
 
-function todayIsoBrazil() {
-  try {
-    const parts = new Intl.DateTimeFormat("en-CA", {
-      timeZone: TIMEZONE,
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-    }).formatToParts(new Date());
-    const y = parts.find((p) => p.type === "year")?.value;
-    const m = parts.find((p) => p.type === "month")?.value;
-    const d = parts.find((p) => p.type === "day")?.value;
-    return `${y}-${m}-${d}`;
-  } catch {
-    return new Date().toISOString().slice(0, 10);
+  if (key === "adsMeta") {
+    const adAccountId = String(conn.adAccountId || "").trim();
+    const token = String(
+      conn.accessToken || process.env.META_ADS_ACCESS_TOKEN || ""
+    ).trim();
+    const webhookUrl = String(conn.webhookUrl || "").trim();
+
+    if (!/^(act_)?\d{6,25}$/.test(adAccountId)) {
+      return {
+        ok: false,
+        error:
+          "Ad Account ID inválido: informe no formato 'act_1234567890' (ou apenas os números da conta).",
+      };
+    }
+    if (token.length < 30 || /\s/.test(token)) {
+      return {
+        ok: false,
+        error:
+          "Meta Ads Access Token inválido: cole o token real da Meta (mínimo 30 caracteres, sem espaços).",
+      };
+    }
+    if (webhookUrl && !isValidHttpsUrl(webhookUrl)) {
+      return {
+        ok: false,
+        error: "URL de Webhook Social Media inválida: deve começar com https://",
+      };
+    }
+    return { ok: true };
   }
-}
 
-function daysBetweenIso(startIso, endIso) {
-  try {
-    if (!startIso || !endIso) return 0;
-    const a = Date.parse(`${String(startIso).slice(0, 10)}T00:00:00Z`);
-    const b = Date.parse(`${String(endIso).slice(0, 10)}T00:00:00Z`);
-    if (Number.isNaN(a) || Number.isNaN(b)) return 0;
-    return Math.floor((b - a) / (24 * 60 * 60 * 1000));
-  } catch {
-    return 0;
+  if (key === "financeiroPix") {
+    const pix = String(conn.pixKeyHint || process.env.PIX_KEY || "").trim();
+    const endpoint = String(
+      conn.endpointUrl || process.env.FINANCE_WEBHOOK_URL || ""
+    ).trim();
+
+    if (!pix && !endpoint) {
+      return {
+        ok: false,
+        error: "Informe uma Chave PIX válida ou uma URL HTTPS financeira.",
+      };
+    }
+    if (pix) {
+      const pixCheck = validatePixKeyFormat(pix);
+      if (!pixCheck.ok) return pixCheck;
+    }
+    if (endpoint && !isValidHttpsUrl(endpoint)) {
+      return {
+        ok: false,
+        error: "Endpoint financeiro inválido: informe uma URL completa começando com https://",
+      };
+    }
+    return { ok: true };
   }
-}
 
-function currentHourBrazil() {
-  try {
-    const str = new Intl.DateTimeFormat("pt-BR", {
-      timeZone: TIMEZONE,
-      hour: "2-digit",
-      hour12: false,
-    }).format(new Date());
-    return Number(str);
-  } catch {
-    return new Date().getHours();
-  }
-}
-
-function formatBRL(value) {
-  const num = Number(value) || 0;
-  return num.toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
-}
-
-function normalizePhone(phone) {
-  return String(phone || "").replace(/\D/g, "");
-}
-
-function maskSecret(val) {
-  const s = String(val || "").trim();
-  if (!s) return "";
-  if (s.length <= 8) return "••••••••";
-  return `${s.slice(0, 4)}••••${s.slice(-4)}`;
-}
-
-/**
- * Autenticação segura com token assinado (HMAC-SHA256) para proteger dados jurídicos (LGPD).
- */
-function createAuthToken() {
-  const payload = Buffer.from(
-    JSON.stringify({
-      role: "lawyer",
-      firm: "Jancieli Conhaqui Advocacia",
-      iat: Date.now(),
-      exp: Date.now() + 7 * 24 * 60 * 60 * 1000, // 7 dias
-    })
-  ).toString("base64url");
-  const sig = crypto
-    .createHmac("sha256", AUTH_SECRET)
-    .update(payload)
-    .digest("base64url");
-  return `${payload}.${sig}`;
-}
-
-function verifyAuthToken(token) {
-  try {
-    if (!token || typeof token !== "string") return null;
-    const [payload, sig] = token.split(".");
-    if (!payload || !sig) return null;
-    const expected = crypto
-      .createHmac("sha256", AUTH_SECRET)
-      .update(payload)
-      .digest("base64url");
-    if (sig !== expected) return null;
-    const decoded = JSON.parse(
-      Buffer.from(payload, "base64url").toString("utf8")
-    );
-    if (!decoded.exp || decoded.exp < Date.now()) return null;
-    return decoded;
-  } catch {
-    return null;
-  }
-}
-
-function requireAuth(req, res, next) {
-  const authHeader = req.headers.authorization || "";
-  const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
-  const verified = verifyAuthToken(token);
-  if (!verified) {
-    return res.status(401).json({
-      ok: false,
-      error: "Acesso não autorizado. Faça login na Central Jurídica.",
-    });
-  }
-  req.auth = verified;
-  return next();
+  return { ok: false, error: "Tipo de integração desconhecido." };
 }
 
 /**
- * Estrutura inicial limpa do banco de dados (zero dados fictícios).
- */
-function defaultAgents() {
-  return [
-    {
-      id: "ag-sdr",
-      name: "SDR de IA (Qualificador + Agendador)",
-      role: "Responde novos leads no WhatsApp, qualifica área/urgência, consulta horários na agenda e envia proposta para aprovação.",
-      requiresApproval: true,
-      active: true,
-      rule: "Qualificar área do direito, urgência e resumo; sugerir horário livre na agenda respeitando o Código de Ética da OAB e aguardar aprovação.",
-    },
-    {
-      id: "ag-atendimento",
-      name: "Atendimento & Pós-Venda IA",
-      role: "Atende clientes ativos com o histórico completo na tela e faz acompanhamento pós-venda.",
-      requiresApproval: true,
-      active: true,
-      rule: "Ler todo o histórico do cliente antes de sugerir resposta rápida e gerar acompanhamentos pós-venda para aprovação.",
-    },
-    {
-      id: "ag-trafego",
-      name: "Gestor de Tráfego IA",
-      role: "Cruza cada contrato fechado com o anúncio de origem no Meta Ads e propõe cortar anúncios caros sem retorno.",
-      requiresApproval: true,
-      active: true,
-      rule: "Cruzar vendas fechadas com anúncios; sugerir pausa de anúncios acima do custo-alvo para aprovação antes de pausar no Meta Ads.",
-    },
-    {
-      id: "ag-social",
-      name: "Social Media IA",
-      role: "Cria roteiros completos de carrosséis educativos (6 slides + legenda) dentro do Provimento 205/2021 da OAB.",
-      requiresApproval: true,
-      active: true,
-      rule: "Produzir conteúdo estritamente informativo e ético (sem mercantilização ou promessa de resultado) e submeter à aprovação.",
-    },
-    {
-      id: "ag-financeiro",
-      name: "Financeiro IA (Caixa do Dia + Cobrança)",
-      role: "Consolida o caixa do dia, detecta parcelas em atraso e prepara cobranças cordiais para aprovação.",
-      requiresApproval: true,
-      active: true,
-      rule: "Reconciliar caixa matinal, localizar clientes vencidos e enfileirar cobrança com PIX para aprovação antes do disparo.",
-    },
-    {
-      id: "ag-pessoal",
-      name: "Assistente Pessoal",
-      role: "Organiza agenda e rotinas do dia e envia toda manhã no WhatsApp da Dra. Jancieli o que andou e o que espera aprovação.",
-      requiresApproval: true,
-      active: true,
-      rule: "Consolidar resumo matinal às 08h com agenda, caixa, movimentações e pendências de aprovação.",
-    },
-  ];
-}
-
-function defaultDatabase() {
-  return {
-    firmName: "Jancieli Conhaqui Advocacia",
-    lawyerName: "Dra. Jancieli Conhaqui",
-    architecture: "custom",
-    size: "small",
-    whatsappCurrent: "business",
-    strictApprovalMode: true,
-    settings: {
-      morningBriefHour: Number(process.env.MORNING_BRIEF_HOUR || 8),
-      maxCostPerContract: Number(process.env.MAX_COST_PER_CONTRACT || 500),
-      postSaleDays: 5,
-      firmTrainingPrompt: "",
-    },
-    lastMorningAutomationDate: null,
-    processedMessageIds: [],
-    connections: {
-      whatsappBusinessApi: {
-        connected: Boolean(
-          process.env.WHATSAPP_PHONE_NUMBER_ID && process.env.WHATSAPP_ACCESS_TOKEN
-        ),
-        label: "WhatsApp Business + Meta Cloud API",
-        phoneNumberId: process.env.WHATSAPP_PHONE_NUMBER_ID || "",
-        accessToken: process.env.WHATSAPP_ACCESS_TOKEN || "",
-        verifyToken: process.env.WHATSAPP_VERIFY_TOKEN || "jc_advocacia_verify",
-        appSecret: process.env.META_APP_SECRET || "",
-        lawyerPersonalWhatsApp: process.env.LAWYER_PERSONAL_WHATSAPP || "",
-        webhookUrl: "",
-        lastSync:
-          process.env.WHATSAPP_PHONE_NUMBER_ID && process.env.WHATSAPP_ACCESS_TOKEN
-            ? "Configurado via servidor"
-            : "Aguardando vínculo",
-      },
-      googleCalendar: {
-        connected: Boolean(
-          process.env.GOOGLE_CALENDAR_ID &&
-            (process.env.GOOGLE_CALENDAR_ACCESS_TOKEN ||
-              process.env.GOOGLE_CALENDAR_WEBHOOK_URL)
-        ),
-        label: "Agenda da Dra. Jancieli (Google Calendar)",
-        calendarId: process.env.GOOGLE_CALENDAR_ID || "primary",
-        accessToken: process.env.GOOGLE_CALENDAR_ACCESS_TOKEN || "",
-        webhookUrl: process.env.GOOGLE_CALENDAR_WEBHOOK_URL || "",
-        lastSync: "Aguardando vínculo",
-      },
-      financeiroPix: {
-        connected: Boolean(process.env.PIX_KEY || process.env.FINANCE_WEBHOOK_URL),
-        label: "Financeiro / Cobrança / PIX",
-        endpointUrl: process.env.FINANCE_WEBHOOK_URL || "",
-        pixKeyHint: process.env.PIX_KEY || "",
-        apiKey: process.env.FINANCE_API_KEY || "",
-        lastSync: "Aguardando vínculo",
-      },
-      adsMeta: {
-        connected: Boolean(
-          process.env.META_AD_ACCOUNT_ID && process.env.META_ADS_ACCESS_TOKEN
-        ),
-        label: "Meta Ads & Social Media",
-        adAccountId: process.env.META_AD_ACCOUNT_ID || "",
-        accessToken: process.env.META_ADS_ACCESS_TOKEN || "",
-        webhookUrl: process.env.SOCIAL_WEBHOOK_URL || "",
-        lastSync: "Aguardando vínculo",
-      },
-      openai: {
-        connected: Boolean(
-          process.env.ANTHROPIC_API_KEY ||
-            process.env.CLAUDE_API_KEY ||
-            process.env.APINEX_API_KEY ||
-            process.env.GEMINI_API_KEY ||
-            process.env.GROQ_API_KEY ||
-            process.env.OPENAI_API_KEY
-        ),
-        label: "Motor de IA (Claude / APInex / Gemini / Groq / OpenAI)",
-        provider:
-          process.env.AI_PROVIDER ||
-          (process.env.ANTHROPIC_API_KEY || process.env.CLAUDE_API_KEY
-            ? "claude"
-            : process.env.APINEX_API_KEY
-            ? "apinex"
-            : process.env.GROQ_API_KEY
-            ? "groq"
-            : "gemini"),
-        apiKey:
-          process.env.ANTHROPIC_API_KEY ||
-          process.env.CLAUDE_API_KEY ||
-          process.env.APINEX_API_KEY ||
-          process.env.GEMINI_API_KEY ||
-          process.env.GROQ_API_KEY ||
-          process.env.OPENAI_API_KEY ||
-          "",
-        model:
-          process.env.AI_MODEL ||
-          process.env.OPENAI_MODEL ||
-          (process.env.ANTHROPIC_API_KEY || process.env.CLAUDE_API_KEY
-            ? "claude-haiku-5-5"
-            : process.env.APINEX_API_KEY
-            ? "free/claude-sonnet-4.6"
-            : process.env.GROQ_API_KEY
-            ? "llama-3.3-70b-versatile"
-            : "gemini-2.5-flash"),
-        lastSync:
-          process.env.ANTHROPIC_API_KEY ||
-          process.env.CLAUDE_API_KEY ||
-          process.env.APINEX_API_KEY ||
-          process.env.GEMINI_API_KEY ||
-          process.env.GROQ_API_KEY ||
-          process.env.OPENAI_API_KEY
-            ? "Configurado via servidor"
-            : "Aguardando chave API (Claude, APInex, Gemini ou Groq)",
-      },
-    },
-    morningCashCheck: {
-      done: false,
-      checkedAt: null,
-      date: null,
-      openingBalance: 0,
-      notes: "",
-    },
-    clients: [],
-    approvals: [],
-    routines: [],
-    campaigns: [],
-    carousels: [],
-    transactions: [],
-    // Guarda apenas os dossiês compactos finais (sem texto bruto de 400 páginas) para manter o Supabase leve
-    processAnalyses: [],
-    agents: defaultAgents(),
-    activityLog: [],
-  };
-}
-
-function hydrateDatabase(parsed) {
-  const base = defaultDatabase();
-  if (!parsed || typeof parsed !== "object") return base;
-  return {
-    ...base,
-    ...parsed,
-    settings: { ...base.settings, ...(parsed.settings || {}) },
-    morningCashCheck: {
-      ...base.morningCashCheck,
-      ...(parsed.morningCashCheck || {}),
-    },
-    processedMessageIds: Array.isArray(parsed.processedMessageIds)
-      ? parsed.processedMessageIds.slice(-500)
-      : [],
-    connections: {
-      whatsappBusinessApi: {
-        ...base.connections.whatsappBusinessApi,
-        ...(parsed.connections?.whatsappBusinessApi || {}),
-      },
-      googleCalendar: {
-        ...base.connections.googleCalendar,
-        ...(parsed.connections?.googleCalendar || {}),
-      },
-      financeiroPix: {
-        ...base.connections.financeiroPix,
-        ...(parsed.connections?.financeiroPix || {}),
-      },
-      adsMeta: {
-        ...base.connections.adsMeta,
-        ...(parsed.connections?.adsMeta || {}),
-      },
-      openai: {
-        ...base.connections.openai,
-        ...(parsed.connections?.openai || {}),
-      },
-    },
-    clients: Array.isArray(parsed.clients) ? parsed.clients : [],
-    approvals: Array.isArray(parsed.approvals) ? parsed.approvals : [],
-    routines: Array.isArray(parsed.routines) ? parsed.routines : [],
-    campaigns: Array.isArray(parsed.campaigns) ? parsed.campaigns : [],
-    carousels: Array.isArray(parsed.carousels) ? parsed.carousels : [],
-    transactions: Array.isArray(parsed.transactions) ? parsed.transactions : [],
-    processAnalyses: Array.isArray(parsed.processAnalyses)
-      ? parsed.processAnalyses.slice(0, 40)
-      : [],
-    agents:
-      Array.isArray(parsed.agents) && parsed.agents.length > 0
-        ? parsed.agents
-        : base.agents,
-    activityLog: Array.isArray(parsed.activityLog) ? parsed.activityLog : [],
-  };
-}
-
-/**
- * Valida se os campos obrigatórios de cada integração foram realmente preenchidos.
+ * Valida se os campos obrigatórios de cada integração foram preenchidos com coerência.
  */
 function hasRequiredConnectionFields(key, conn = {}) {
+  return validateConnectionCoherence(key, conn).ok;
+}
+
+/**
+ * Testa alcance real de uma URL HTTPS externa (rejeita domínios falsos/inexistentes).
+ */
+async function probeHttpsEndpoint(url) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 6000);
+  try {
+    const resp = await fetch(url, {
+      method: "HEAD",
+      signal: controller.signal,
+    }).catch(() =>
+      fetch(url, { method: "GET", signal: controller.signal })
+    );
+    clearTimeout(timer);
+    if (resp && resp.status < 500) {
+      return { ok: true, status: resp.status };
+    }
+    return {
+      ok: false,
+      error: `O servidor informado respondeu com erro HTTP ${resp?.status || 500}.`,
+    };
+  } catch (err) {
+    clearTimeout(timer);
+    return {
+      ok: false,
+      error: `Não foi possível alcançar a URL informada (${err?.message || "domínio inacessível"}).`,
+    };
+  }
+}
+
+/**
+ * Executa a validação completa (coerência de formato + teste real na API externa).
+ * Nenhuma conta é marcada como vinculada sem passar por esta verificação.
+ */
+async function verifyConnectionLive(db, key, candidateConn) {
+  const formatCheck = validateConnectionCoherence(key, candidateConn);
+  if (!formatCheck.ok) {
+    return { ok: false, message: formatCheck.error };
+  }
+
+  const tempDb = hydrateDatabase(JSON.parse(JSON.stringify(db)));
+  tempDb.connections[key] = candidateConn;
+  const cfg = getEffectiveConfig(tempDb);
+
   if (key === "whatsappBusinessApi") {
-    return Boolean(
-      String(conn.phoneNumberId || "").trim() &&
-        String(conn.accessToken || process.env.WHATSAPP_ACCESS_TOKEN || "").trim() &&
-        String(conn.verifyToken || "").trim()
-    );
+    try {
+      const resp = await fetch(
+        `https://graph.facebook.com/v21.0/${encodeURIComponent(cfg.whatsappPhoneId)}`,
+        { headers: { Authorization: `Bearer ${cfg.whatsappToken}` } }
+      );
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok && data?.id) {
+        return {
+          ok: true,
+          lastSyncLabel: `Verificado (${data.display_phone_number || cfg.whatsappPhoneId}) às ${nowTimeLabel()}`,
+          message: `WhatsApp conectado e verificado na Meta! Número: ${
+            data.display_phone_number || cfg.whatsappPhoneId
+          }`,
+        };
+      }
+      return {
+        ok: false,
+        message: `Meta recusou as credenciais (${resp.status}): ${
+          data?.error?.message || "Verifique o Phone Number ID e o Access Token."
+        }`,
+      };
+    } catch (err) {
+      return { ok: false, message: `Erro de rede ao validar Meta WhatsApp: ${err.message}` };
+    }
   }
+
   if (key === "openai") {
-    return Boolean(
-      String(
-        conn.apiKey ||
-          process.env.ANTHROPIC_API_KEY ||
-          process.env.CLAUDE_API_KEY ||
-          process.env.APINEX_API_KEY ||
-          process.env.GEMINI_API_KEY ||
-          process.env.GROQ_API_KEY ||
-          process.env.OPENAI_API_KEY ||
-          ""
-      ).trim() && String(conn.model || "").trim()
-    );
+    try {
+      const aiTest = await testAiProviderGeneration(cfg);
+      if (aiTest.ok) {
+        return {
+          ok: true,
+          resolvedProvider: aiTest.provider,
+          resolvedModel: aiTest.model,
+          lastSyncLabel: `${aiTest.label} às ${nowTimeLabel()}`,
+          message: aiTest.message,
+        };
+      }
+      return { ok: false, message: aiTest.message };
+    } catch (err) {
+      return { ok: false, message: `Erro de rede ao testar IA: ${err.message}` };
+    }
   }
+
   if (key === "googleCalendar") {
-    return Boolean(
-      String(conn.calendarId || "").trim() &&
-        (String(
-          conn.accessToken || process.env.GOOGLE_CALENDAR_ACCESS_TOKEN || ""
-        ).trim() ||
-          String(
-            conn.webhookUrl || process.env.GOOGLE_CALENDAR_WEBHOOK_URL || ""
-          ).trim())
-    );
+    if (cfg.calendarToken) {
+      try {
+        const resp = await fetch(
+          `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(
+            cfg.calendarId
+          )}`,
+          { headers: { Authorization: `Bearer ${cfg.calendarToken}` } }
+        );
+        const data = await resp.json().catch(() => ({}));
+        if (resp.ok && data?.id) {
+          return {
+            ok: true,
+            lastSyncLabel: `Google Calendar OK às ${nowTimeLabel()}`,
+            message: `Google Calendar conectado: ${data.summary || cfg.calendarId}`,
+          };
+        }
+        return {
+          ok: false,
+          message: `Google Calendar recusou (${resp.status}): ${
+            data?.error?.message || "Token OAuth inválido ou expirado."
+          }`,
+        };
+      } catch (err) {
+        return { ok: false, message: `Erro de rede Google Calendar: ${err.message}` };
+      }
+    }
+    if (cfg.calendarWebhookUrl) {
+      const probe = await probeHttpsEndpoint(cfg.calendarWebhookUrl);
+      if (!probe.ok) return { ok: false, message: probe.error };
+      return {
+        ok: true,
+        lastSyncLabel: `Webhook verificado às ${nowTimeLabel()}`,
+        message: "Webhook de agenda alcançável e validado com sucesso.",
+      };
+    }
+    return {
+      ok: false,
+      message: "Informe o Access Token do Google Calendar ou uma URL HTTPS válida.",
+    };
   }
+
   if (key === "adsMeta") {
-    return Boolean(
-      String(conn.adAccountId || "").trim() &&
-        String(conn.accessToken || process.env.META_ADS_ACCESS_TOKEN || "").trim()
-    );
+    try {
+      const acct = cfg.metaAdAccountId.startsWith("act_")
+        ? cfg.metaAdAccountId
+        : `act_${cfg.metaAdAccountId}`;
+      const resp = await fetch(
+        `https://graph.facebook.com/v21.0/${encodeURIComponent(
+          acct
+        )}?fields=id,name,account_status&access_token=${encodeURIComponent(
+          cfg.metaAdsToken
+        )}`
+      );
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok && data?.id) {
+        return {
+          ok: true,
+          normalizedAdAccountId: acct,
+          lastSyncLabel: `Meta Ads OK (${data.name || acct}) às ${nowTimeLabel()}`,
+          message: `Conta Meta Ads verificada com sucesso: ${data.name || acct}!`,
+        };
+      }
+      return {
+        ok: false,
+        message: `Meta Ads recusou (${resp.status}): ${
+          data?.error?.message || "Verifique o Ad Account ID e o Access Token."
+        }`,
+      };
+    } catch (err) {
+      return { ok: false, message: `Erro de rede Meta Ads: ${err.message}` };
+    }
   }
+
   if (key === "financeiroPix") {
-    return Boolean(
-      String(conn.pixKeyHint || process.env.PIX_KEY || "").trim() ||
-        String(conn.endpointUrl || process.env.FINANCE_WEBHOOK_URL || "").trim()
-    );
+    const parts = [];
+    if (cfg.pixKey) {
+      const pixCheck = validatePixKeyFormat(cfg.pixKey);
+      if (!pixCheck.ok) return { ok: false, message: pixCheck.error };
+      parts.push(`PIX (${pixCheck.type})`);
+    }
+    if (cfg.financeWebhookUrl) {
+      const probe = await probeHttpsEndpoint(cfg.financeWebhookUrl);
+      if (!probe.ok) return { ok: false, message: probe.error };
+      parts.push("Endpoint HTTPS OK");
+    }
+    return {
+      ok: true,
+      lastSyncLabel: `${parts.join(" + ")} às ${nowTimeLabel()}`,
+      message: `Financeiro validado com sucesso (${parts.join(" + ")}).`,
+    };
   }
-  return false;
+
+  return { ok: false, message: "Conexão não encontrada." };
 }
 
 /**
@@ -2235,7 +2231,8 @@ app.patch("/api/settings", requireAuth, (req, res) => {
 });
 
 // Salvar credenciais/vínculos enviados pelo modal "Vincular Contas"
-app.post("/api/connections", requireAuth, (req, res) => {
+// Agora EXIGE validação de coerência + teste real na API externa antes de vincular!
+app.post("/api/connections", requireAuth, async (req, res) => {
   const db = loadDatabase();
   const { key, fields } = req.body || {};
   if (!key || !db.connections[key] || typeof fields !== "object") {
@@ -2243,10 +2240,28 @@ app.post("/api/connections", requireAuth, (req, res) => {
   }
 
   const current = db.connections[key];
-  const updated = { ...current };
 
+  // Desvincular conta explicitamente
+  if (fields.connected === false) {
+    const cleared = { ...current, connected: false, lastSync: "Desvinculado" };
+    if ("apiKey" in cleared) cleared.apiKey = "";
+    if ("accessToken" in cleared) cleared.accessToken = "";
+    if ("appSecret" in cleared) cleared.appSecret = "";
+    db.connections[key] = cleared;
+    addLog(db, `Conta desvinculada: "${current.label}".`);
+    saveDatabase(db);
+    return res.json({
+      ok: true,
+      message: `"${current.label}" desvinculada.`,
+      state: sanitizeStateForClient(db),
+    });
+  }
+
+  const candidateConn = { ...current };
   for (const [k, v] of Object.entries(fields)) {
-    if (["label", "hasAccessToken", "hasApiKey", "hasAppSecret"].includes(k)) continue;
+    if (["label", "hasAccessToken", "hasApiKey", "hasAppSecret", "connected"].includes(k)) {
+      continue;
+    }
     if (
       ["accessToken", "apiKey", "appSecret"].includes(k) &&
       typeof v === "string" &&
@@ -2254,31 +2269,38 @@ app.post("/api/connections", requireAuth, (req, res) => {
     ) {
       continue;
     }
-    updated[k] = v;
+    candidateConn[k] = typeof v === "string" ? v.trim() : v;
   }
 
-  const hasData = hasRequiredConnectionFields(key, updated);
-
-  if (typeof fields.connected === "boolean") {
-    if (fields.connected && !hasData) {
-      return res.status(400).json({
-        ok: false,
-        error: `Preencha todos os campos obrigatórios de "${current.label}" antes de salvar.`,
-      });
-    }
-    updated.connected = fields.connected;
-    updated.lastSync = fields.connected
-      ? `Vinculado às ${nowTimeLabel()}`
-      : "Desvinculado";
+  const verification = await verifyConnectionLive(db, key, candidateConn);
+  if (!verification.ok) {
+    return res.status(400).json({
+      ok: false,
+      error: verification.message,
+    });
   }
 
-  db.connections[key] = updated;
-  addLog(db, `Configuração atualizada em "${current.label}".`);
+  if (verification.resolvedProvider) candidateConn.provider = verification.resolvedProvider;
+  if (verification.resolvedModel) candidateConn.model = verification.resolvedModel;
+  if (verification.normalizedAdAccountId) {
+    candidateConn.adAccountId = verification.normalizedAdAccountId;
+  }
+
+  db.connections[key] = {
+    ...candidateConn,
+    connected: true,
+    lastSync: verification.lastSyncLabel || `Verificado às ${nowTimeLabel()}`,
+  };
+  addLog(db, `Conta validada e vinculada: "${current.label}".`);
   saveDatabase(db);
-  return res.json({ ok: true, state: sanitizeStateForClient(db) });
+  return res.json({
+    ok: true,
+    message: verification.message,
+    state: sanitizeStateForClient(db),
+  });
 });
 
-// Teste real de conectividade (valida antes de sobrescrever credenciais salvas)
+// Teste real de conectividade (usa a mesma validação rigorosa e só salva se a API confirmar)
 app.post("/api/connections/:key/test", requireAuth, async (req, res) => {
   const db = loadDatabase();
   const { key } = req.params;
@@ -2300,358 +2322,34 @@ app.post("/api/connections/:key/test", requireAuth, async (req, res) => {
     ) {
       continue;
     }
-    candidateConn[k] = v;
+    candidateConn[k] = typeof v === "string" ? v.trim() : v;
   }
 
-  const tempDb = hydrateDatabase(JSON.parse(JSON.stringify(db)));
-  tempDb.connections[key] = candidateConn;
-  const cfg = getEffectiveConfig(tempDb);
-
-  const commitTestedConnection = (lastSyncLabel) => {
-    db.connections[key] = {
-      ...candidateConn,
-      connected: true,
-      lastSync: lastSyncLabel,
-    };
-    addLog(db, `Conexão testada e aprovada: "${db.connections[key].label}".`);
-    saveDatabase(db);
-  };
-
-  if (key === "whatsappBusinessApi") {
-    if (!cfg.whatsappPhoneId || !cfg.whatsappToken) {
-      return res.json({
-        ok: false,
-        message: "Informe o Phone Number ID e o Access Token da Meta para testar.",
-      });
-    }
-    try {
-      const resp = await fetch(
-        `https://graph.facebook.com/v21.0/${cfg.whatsappPhoneId}`,
-        { headers: { Authorization: `Bearer ${cfg.whatsappToken}` } }
-      );
-      const data = await resp.json().catch(() => ({}));
-      if (resp.ok) {
-        commitTestedConnection(`Testado OK às ${nowTimeLabel()}`);
-        return res.json({
-          ok: true,
-          message: `WhatsApp conectado! Número verificado: ${
-            data.display_phone_number || cfg.whatsappPhoneId
-          }`,
-          state: sanitizeStateForClient(db),
-        });
-      }
-      return res.json({
-        ok: false,
-        message: `Meta recusou (${resp.status}): ${data?.error?.message || "Verifique o token."}`,
-      });
-    } catch (err) {
-      return res.json({ ok: false, message: `Erro de rede: ${err.message}` });
-    }
-  }
-
-  if (key === "googleCalendar") {
-    if (cfg.calendarToken) {
-      try {
-        const resp = await fetch(
-          `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(
-            cfg.calendarId
-          )}`,
-          { headers: { Authorization: `Bearer ${cfg.calendarToken}` } }
-        );
-        const data = await resp.json().catch(() => ({}));
-        if (resp.ok) {
-          commitTestedConnection(`Testado OK às ${nowTimeLabel()}`);
-          return res.json({
-            ok: true,
-            message: `Google Calendar conectado: ${data.summary || cfg.calendarId}`,
-            state: sanitizeStateForClient(db),
-          });
-        }
-        return res.json({
-          ok: false,
-          message: `Google Calendar (${resp.status}): ${data?.error?.message || "Token inválido."}`,
-        });
-      } catch (err) {
-        return res.json({ ok: false, message: `Erro de rede: ${err.message}` });
-      }
-    }
-    if (cfg.calendarWebhookUrl) {
-      commitTestedConnection(`Webhook salvo às ${nowTimeLabel()}`);
-      return res.json({
-        ok: true,
-        message: "URL de integração de agenda salva e pronta para receber eventos aprovados.",
-        state: sanitizeStateForClient(db),
-      });
-    }
+  const verification = await verifyConnectionLive(db, key, candidateConn);
+  if (!verification.ok) {
     return res.json({
       ok: false,
-      message: "Informe o Access Token do Google Calendar ou uma URL de webhook de agenda.",
+      message: verification.message,
     });
   }
 
-  if (key === "adsMeta") {
-    const sync = await fetchMetaAdsCampaigns(tempDb);
-    if (sync.synced) {
-      commitTestedConnection(
-        `Conectado (${sync.items.length} anúncios) às ${nowTimeLabel()}`
-      );
-      return res.json({
-        ok: true,
-        message: `Meta Ads conectado! ${sync.items.length} anúncio(s) encontrado(s) nos últimos 30 dias.`,
-        state: sanitizeStateForClient(db),
-      });
-    }
-    return res.json({ ok: false, message: sync.reason });
+  if (verification.resolvedProvider) candidateConn.provider = verification.resolvedProvider;
+  if (verification.resolvedModel) candidateConn.model = verification.resolvedModel;
+  if (verification.normalizedAdAccountId) {
+    candidateConn.adAccountId = verification.normalizedAdAccountId;
   }
 
-  if (key === "openai") {
-    if (!cfg.aiApiKey) {
-      return res.json({
-        ok: false,
-        message:
-          "Cole a chave do Claude (sk-ant-...), APInex (sk-apx-...), Google Gemini (AIza...), Groq (gsk_...) ou OpenAI (sk-...).",
-      });
-    }
-    try {
-      const aiTest = await testAiProviderGeneration(cfg);
-      if (aiTest.ok) {
-        candidateConn.provider = aiTest.provider;
-        candidateConn.model = aiTest.model;
-        commitTestedConnection(`${aiTest.label} às ${nowTimeLabel()}`);
-        return res.json({
-          ok: true,
-          message: aiTest.message,
-          state: sanitizeStateForClient(db),
-        });
-      }
-      return res.json({
-        ok: false,
-        message: aiTest.message,
-      });
-    } catch (err) {
-      return res.json({ ok: false, message: `Erro de rede: ${err.message}` });
-    }
-  }
-
-  if (key === "financeiroPix") {
-    if (!cfg.pixKey && !cfg.financeWebhookUrl) {
-      return res.json({
-        ok: false,
-        message: "Informe a chave PIX ou URL financeira para ativar.",
-      });
-    }
-    commitTestedConnection(`Validado às ${nowTimeLabel()}`);
-    return res.json({
-      ok: true,
-      message: "Financeiro / PIX configurado para as cobranças aprovadas.",
-      state: sanitizeStateForClient(db),
-    });
-  }
-
-  return res.status(404).json({ ok: false, message: "Conexão não encontrada." });
-});
-
-/* ============================================================================
-   ANALISADOR ECONÔMICO DE PROCESSOS PDF (200 A 400+ PÁGINAS — MAP-REDUCE + RAG)
-============================================================================ */
-
-// Etapa 1 (Map): extrai apenas os fatos jurídicos relevantes de um bloco compacto de texto
-app.post("/api/process/analyze-chunk", requireAuth, async (req, res) => {
-  const db = loadDatabase();
-  const {
-    fileName,
-    chunkIndex,
-    totalChunks,
-    pageRange,
-    text,
-    focusArea,
-    customInstruction,
-  } = req.body || {};
-
-  const cleanText = String(text || "").trim();
-  if (!cleanText) {
-    return res.status(400).json({ ok: false, error: "Bloco de texto vazio." });
-  }
-  if (cleanText.length > 85000) {
-    return res.status(413).json({
-      ok: false,
-      error: "Bloco excede o tamanho seguro (85 mil caracteres). Divida em blocos menores.",
-    });
-  }
-
-  const systemPrompt = `Você é um Assistente Jurídico Sênior da Dra. Jancieli Conhaqui Advocacia especialista em leitura técnica e econômica de autos processuais brasileiros (PJe, e-SAJ, Projudi, eProc).
-Sua tarefa nesta etapa (Bloco ${chunkIndex} de ${totalChunks} — Páginas ${pageRange}) é extrair APENAS informações juridicamente relevantes em tópicos ultraconcisos para economizar tokens na consolidação final.
-
-REGRAS ESTRITAS:
-- NUNCA invente dados, datas, valores ou decisões que não estejam no texto.
-- Cite sempre a página entre colchetes, ex.: [p. 14].
-- Ignore completamente burocracia irrelevante (procurações comuns, comprovantes de envio, certidões genéricas de publicação, cabeçalhos repetidos).
-- Capture apenas o que realmente importa:
-  * Identificação (número CNJ, vara, partes, advogados, valor da causa) se aparecer neste trecho.
-  * Peças principais (Inicial, Contestação, Réplica, Recursos, Embargos, Manifestações) e seus argumentos centrais.
-  * Decisões, despachos, liminares, sentenças, acórdãos e dispositivos/condenações.
-  * Datas críticas, prazos, audiências, prescrição/decadência.
-  * Valores, cálculos, pedidos líquidos, verbas deferidas/indeferidas.
-  * Provas relevantes (laudos periciais, depoimentos de testemunhas, documentos decisivos).
-- Se este bloco contiver apenas anexos burocráticos sem relevância jurídica, responda em 1 linha: "Bloco sem peças decisórias relevantes (apenas anexos/burocracia)."`;
-
-  const userPrompt = `Arquivo: ${fileName || "Processo.pdf"}
-Área/Foco: ${focusArea || "Análise Jurídica Geral"}
-${customInstruction ? `Pedido específico da Dra. Jancieli: ${customInstruction}` : ""}
-
-TEXTO EXTRAÍDO (Páginas ${pageRange}):
-${cleanText}`;
-
-  const ai = await callAiWithUsage(db, {
-    systemPrompt,
-    userPrompt,
-    temperature: 0.2,
-    maxTokens: 1100,
-  });
-
-  if (!ai.ok) {
-    return res.status(ai.status || 502).json({
-      ok: false,
-      retryable: Boolean(ai.retryable),
-      error: ai.error || "Falha ao analisar bloco na IA.",
-    });
-  }
-
-  return res.json({
-    ok: true,
-    chunkIndex,
-    pageRange,
-    summary: ai.text,
-    provider: ai.provider,
-    model: ai.model,
-    usage: {
-      inputTokens: ai.inputTokens || 0,
-      outputTokens: ai.outputTokens || 0,
-    },
-  });
-});
-
-// Etapa 2 (Reduce): consolida todos os extratos em um Dossiê Jurídico completo e salva apenas o resumo no Supabase
-app.post("/api/process/consolidate", requireAuth, async (req, res) => {
-  const db = loadDatabase();
-  const {
-    fileName,
-    totalPages,
-    analyzedPages,
-    scannedPages,
-    mode,
-    focusArea,
-    customInstruction,
-    chunkSummaries,
-    tokenStats,
-  } = req.body || {};
-
-  if (!Array.isArray(chunkSummaries) || chunkSummaries.length === 0) {
-    return res
-      .status(400)
-      .json({ ok: false, error: "Nenhum resumo de bloco enviado para consolidação." });
-  }
-
-  const combinedExtracts = chunkSummaries
-    .map(
-      (c, i) =>
-        `=== BLOCO ${i + 1} (Páginas ${c.pageRange || "?"}) ===\n${String(
-          c.summary || ""
-        ).trim()}`
-    )
-    .join("\n\n")
-    .slice(0, 120000);
-
-  const systemPrompt = `Você é um Advogado Sênior e Consultor Processual da Dra. Jancieli Conhaqui Advocacia.
-Consolide os extratos abaixo em um DOSSIÊ JURÍDICO COMPLETO, objetivo, fiel aos autos e imediatamente acionável pela advogada.
-
-ESTRUTURA OBRIGATÓRIA DA RESPOSTA (em Português do Brasil claro e técnico):
-1. **IDENTIFICAÇÃO DO PROCESSO** (Número CNJ, Vara/Comarca/Tribunal, Classe/Área, Partes, Valor da Causa — informe "Não localizado nos trechos analisados" caso algum item não apareça).
-2. **RESUMO EXECUTIVO** (visão geral clara do litígio e fase atual em 1 a 2 parágrafos).
-3. **LINHA DO TEMPO CRONOLÓGICA** (principais marcos processuais ordenados por data, sempre citando [p. X]).
-4. **PEDIDOS DA PARTE AUTORA vs. TESE DA DEFESA** (comparativo direto dos pontos controvertidos).
-5. **PROVAS, DEPOIMENTOS E LAUDOS DECISIVOS** (o que efetivamente pesa a favor e contra, com [p. X]).
-6. **DECISÕES, SENTENÇAS, ACÓRDÃOS E VALORES** (resumo fiel dos dispositivos, deferimentos, indeferimentos e cálculos).
-7. **RISCOS, NULIDADES, PRAZOS E PONTOS DE ATENÇÃO** (alertas críticos que a Dra. Jancieli não pode deixar passar).
-8. **ESTRATÉGIA E PRÓXIMOS PASSOS SUGERIDOS** (recomendações práticas e diretas para atuação no processo).
-
-REGRAS:
-- Jamais invente fatos, números de processo, artigos ou páginas.
-- Preserve as citações de página [p. X] para a advogada conferir no PDF original em segundos.`;
-
-  const userPrompt = `Arquivo: ${fileName || "Processo.pdf"}
-Total de páginas no PDF: ${totalPages || "?"} | Páginas analisadas: ${analyzedPages || "?"} (${
-    mode === "economy" ? "Modo Ultra-Econômico - Triagem Inteligente" : "Modo Leitura Integral"
-  }) | Páginas sem texto (imagem/scan): ${scannedPages || 0}
-Foco Jurídico: ${focusArea || "Análise Jurídica Geral"}
-${customInstruction ? `Objetivo/Instrução específica da Dra. Jancieli: ${customInstruction}` : ""}
-
-EXTRATOS EXTRAÍDOS DOS AUTOS:
-${combinedExtracts}`;
-
-  const ai = await callAiWithUsage(db, {
-    systemPrompt,
-    userPrompt,
-    temperature: 0.25,
-    maxTokens: 3200,
-  });
-
-  if (!ai.ok) {
-    return res.status(ai.status || 502).json({
-      ok: false,
-      retryable: Boolean(ai.retryable),
-      error: ai.error || "Falha ao consolidar análise final.",
-    });
-  }
-
-  const totalInputTokens =
-    Number(tokenStats?.inputTokens || 0) + Number(ai.inputTokens || 0);
-  const totalOutputTokens =
-    Number(tokenStats?.outputTokens || 0) + Number(ai.outputTokens || 0);
-
-  const savedRecord = {
-    id: `proc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-    fileName: String(fileName || "Processo.pdf").slice(0, 140),
-    totalPages: Number(totalPages) || 0,
-    analyzedPages: Number(analyzedPages) || 0,
-    scannedPages: Number(scannedPages) || 0,
-    mode: mode === "economy" ? "economy" : "full",
-    focusArea: String(focusArea || "Análise Jurídica Geral"),
-    customInstruction: String(customInstruction || "").slice(0, 400),
-    provider: ai.provider,
-    model: ai.model,
-    inputTokens: totalInputTokens,
-    outputTokens: totalOutputTokens,
-    charsSavedPct: Number(tokenStats?.charsSavedPct || 0),
-    analysis: ai.text,
-    qaHistory: [],
-    createdAt: `${todayIsoBrazil().split("-").reverse().join("/")} às ${nowTimeLabel()}`,
+  db.connections[key] = {
+    ...candidateConn,
+    connected: true,
+    lastSync: verification.lastSyncLabel || `Verificado às ${nowTimeLabel()}`,
   };
-
-  if (!Array.isArray(db.processAnalyses)) db.processAnalyses = [];
-  db.processAnalyses.unshift(savedRecord);
-  // Mantém no máximo 40 dossiês compactos para manter o banco JSON no Supabase super leve
-  if (db.processAnalyses.length > 40) {
-    db.processAnalyses = db.processAnalyses.slice(0, 40);
-  }
-
-  addLog(
-    db,
-    `Processo analisado: "${savedRecord.fileName}" (${savedRecord.analyzedPages}/${savedRecord.totalPages} págs • ${
-      totalInputTokens + totalOutputTokens
-    } tokens no ${ai.model}).`
-  );
+  addLog(db, `Conexão testada e vinculada: "${db.connections[key].label}".`);
   saveDatabase(db);
 
   return res.json({
     ok: true,
-    record: savedRecord,
-    usage: {
-      inputTokens: ai.inputTokens || 0,
-      outputTokens: ai.outputTokens || 0,
-      totalInputTokens,
-      totalOutputTokens,
-    },
+    message: verification.message,
     state: sanitizeStateForClient(db),
   });
 });
