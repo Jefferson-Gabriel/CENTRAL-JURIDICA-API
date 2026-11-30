@@ -434,6 +434,57 @@ function hydrateDatabase(parsed) {
 }
 
 /**
+ * Valida se os campos obrigatórios de cada integração foram realmente preenchidos.
+ */
+function hasRequiredConnectionFields(key, conn = {}) {
+  if (key === "whatsappBusinessApi") {
+    return Boolean(
+      String(conn.phoneNumberId || "").trim() &&
+        String(conn.accessToken || process.env.WHATSAPP_ACCESS_TOKEN || "").trim() &&
+        String(conn.verifyToken || "").trim()
+    );
+  }
+  if (key === "openai") {
+    return Boolean(
+      String(
+        conn.apiKey ||
+          process.env.ANTHROPIC_API_KEY ||
+          process.env.CLAUDE_API_KEY ||
+          process.env.APINEX_API_KEY ||
+          process.env.GEMINI_API_KEY ||
+          process.env.GROQ_API_KEY ||
+          process.env.OPENAI_API_KEY ||
+          ""
+      ).trim() && String(conn.model || "").trim()
+    );
+  }
+  if (key === "googleCalendar") {
+    return Boolean(
+      String(conn.calendarId || "").trim() &&
+        (String(
+          conn.accessToken || process.env.GOOGLE_CALENDAR_ACCESS_TOKEN || ""
+        ).trim() ||
+          String(
+            conn.webhookUrl || process.env.GOOGLE_CALENDAR_WEBHOOK_URL || ""
+          ).trim())
+    );
+  }
+  if (key === "adsMeta") {
+    return Boolean(
+      String(conn.adAccountId || "").trim() &&
+        String(conn.accessToken || process.env.META_ADS_ACCESS_TOKEN || "").trim()
+    );
+  }
+  if (key === "financeiroPix") {
+    return Boolean(
+      String(conn.pixKeyHint || process.env.PIX_KEY || "").trim() ||
+        String(conn.endpointUrl || process.env.FINANCE_WEBHOOK_URL || "").trim()
+    );
+  }
+  return false;
+}
+
+/**
  * Camada de Persistência Híbrida (Memória + Supabase Cloud + Backup JSON local).
  */
 let memoryDb = null;
@@ -538,6 +589,15 @@ async function initDatabase() {
   if (isSupabaseConfigured()) {
     const remote = await fetchStateFromSupabase();
     if (remote && remote !== "EMPTY") {
+      for (const key of Object.keys(remote.connections || {})) {
+        if (
+          remote.connections[key]?.connected &&
+          !hasRequiredConnectionFields(key, remote.connections[key])
+        ) {
+          remote.connections[key].connected = false;
+          remote.connections[key].lastSync = "Aguardando vínculo";
+        }
+      }
       memoryDb = remote;
       writeLocalBackup(memoryDb);
       console.log("Banco de dados carregado do Supabase Cloud com sucesso.");
@@ -1796,17 +1856,13 @@ app.post("/api/connections", requireAuth, (req, res) => {
     updated[k] = v;
   }
 
-  const hasData = Object.entries(updated).some(
-    ([k, v]) =>
-      !["connected", "label", "lastSync"].includes(k) &&
-      String(v || "").trim().length > 0
-  );
+  const hasData = hasRequiredConnectionFields(key, updated);
 
   if (typeof fields.connected === "boolean") {
     if (fields.connected && !hasData) {
       return res.status(400).json({
         ok: false,
-        error: `Preencha ao menos um campo de "${current.label}" antes de vincular.`,
+        error: `Preencha todos os campos obrigatórios de "${current.label}" antes de salvar.`,
       });
     }
     updated.connected = fields.connected;
