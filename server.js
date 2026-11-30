@@ -38,7 +38,15 @@ loadLocalEnv();
 
 const app = express();
 app.use(cors());
-app.use(express.json({ limit: "4mb" }));
+// Captura o rawBody para validação opcional de assinatura X-Hub-Signature-256 da Meta
+app.use(
+  express.json({
+    limit: "4mb",
+    verify: (req, _res, buf) => {
+      req.rawBody = buf;
+    },
+  })
+);
 
 /**
  * Configurações gerais via variáveis de ambiente (ou salvos pelo painel).
@@ -82,7 +90,6 @@ function buildSupabaseHeaders(extraHeaders = {}) {
     apikey: SUPABASE_SERVICE_ROLE_KEY,
     ...extraHeaders,
   };
-  // As chaves novas (sb_secret_...) não são JWT e devem ir apenas no header apikey
   if (!SUPABASE_SERVICE_ROLE_KEY.startsWith("sb_secret_")) {
     headers.Authorization = `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`;
   }
@@ -118,6 +125,18 @@ function todayIsoBrazil() {
     return `${y}-${m}-${d}`;
   } catch {
     return new Date().toISOString().slice(0, 10);
+  }
+}
+
+function daysBetweenIso(startIso, endIso) {
+  try {
+    if (!startIso || !endIso) return 0;
+    const a = Date.parse(`${String(startIso).slice(0, 10)}T00:00:00Z`);
+    const b = Date.parse(`${String(endIso).slice(0, 10)}T00:00:00Z`);
+    if (Number.isNaN(a) || Number.isNaN(b)) return 0;
+    return Math.floor((b - a) / (24 * 60 * 60 * 1000));
+  } catch {
+    return 0;
   }
 }
 
@@ -274,6 +293,7 @@ function defaultDatabase() {
       firmTrainingPrompt: "",
     },
     lastMorningAutomationDate: null,
+    processedMessageIds: [],
     connections: {
       whatsappBusinessApi: {
         connected: Boolean(
@@ -283,6 +303,7 @@ function defaultDatabase() {
         phoneNumberId: process.env.WHATSAPP_PHONE_NUMBER_ID || "",
         accessToken: process.env.WHATSAPP_ACCESS_TOKEN || "",
         verifyToken: process.env.WHATSAPP_VERIFY_TOKEN || "jc_advocacia_verify",
+        appSecret: process.env.META_APP_SECRET || "",
         lawyerPersonalWhatsApp: process.env.LAWYER_PERSONAL_WHATSAPP || "",
         webhookUrl: "",
         lastSync:
@@ -356,7 +377,7 @@ function defaultDatabase() {
             ? "free/claude-sonnet-4.6"
             : process.env.GROQ_API_KEY
             ? "llama-3.3-70b-versatile"
-            : "gemini-3.5-flash-lite"),
+            : "gemini-2.5-flash"),
         lastSync:
           process.env.ANTHROPIC_API_KEY ||
           process.env.CLAUDE_API_KEY ||
@@ -397,6 +418,9 @@ function hydrateDatabase(parsed) {
       ...base.morningCashCheck,
       ...(parsed.morningCashCheck || {}),
     },
+    processedMessageIds: Array.isArray(parsed.processedMessageIds)
+      ? parsed.processedMessageIds.slice(-500)
+      : [],
     connections: {
       whatsappBusinessApi: {
         ...base.connections.whatsappBusinessApi,
@@ -649,6 +673,7 @@ function saveDatabase(db) {
 function sanitizeStateForClient(db) {
   return {
     ...db,
+    processedMessageIds: undefined,
     connections: {
       whatsappBusinessApi: {
         ...db.connections.whatsappBusinessApi,
@@ -657,6 +682,11 @@ function sanitizeStateForClient(db) {
             process.env.WHATSAPP_ACCESS_TOKEN
         ),
         accessToken: maskSecret(db.connections.whatsappBusinessApi.accessToken),
+        hasAppSecret: Boolean(
+          db.connections.whatsappBusinessApi.appSecret ||
+            process.env.META_APP_SECRET
+        ),
+        appSecret: maskSecret(db.connections.whatsappBusinessApi.appSecret),
       },
       googleCalendar: {
         ...db.connections.googleCalendar,
@@ -698,9 +728,18 @@ function sanitizeStateForClient(db) {
 }
 
 function addLog(db, text) {
+  const timeNow = nowTimeLabel();
+  // Evita spam idêntico no mesmo minuto
+  if (
+    db.activityLog[0] &&
+    db.activityLog[0].text === text &&
+    db.activityLog[0].time === timeNow
+  ) {
+    return;
+  }
   db.activityLog.unshift({
     id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-    time: nowTimeLabel(),
+    time: timeNow,
     date: todayIsoBrazil(),
     text,
   });
@@ -716,7 +755,30 @@ function getEffectiveConfig(db) {
     process.env.OPENAI_MODEL ||
     "claude-haiku-5-5";
   const normalizedModel =
-    rawModel === "gemini-2.5-flash" ? "gemini-3.5-flash-lite" : rawModel;
+    rawModel === "gemini-3.5-flash-lite" ? "gemini-2.5-flash" : rawModel;
+
+  const effectiveKey =
+    db.connections.openai.apiKey ||
+    process.env.ANTHROPIC_API_KEY ||
+    process.env.CLAUDE_API_KEY ||
+    process.env.APINEX_API_KEY ||
+    process.env.GEMINI_API_KEY ||
+    process.env.GROQ_API_KEY ||
+    process.env.OPENAI_API_KEY ||
+    "";
+
+  const selectedProvider = db.connections.openai.provider || process.env.AI_PROVIDER || "";
+
+  const resolvedProvider = (() => {
+    if (effectiveKey.startsWith("sk-ant-")) return "claude";
+    if (effectiveKey.startsWith("sk-apx-")) return "apinex";
+    if (effectiveKey.startsWith("AIza")) return "gemini";
+    if (effectiveKey.startsWith("gsk_")) return "groq";
+    // Respeita se o usuário escolheu apinex manualmente mesmo se a chave começar com sk-
+    if (selectedProvider === "apinex") return "apinex";
+    if (effectiveKey.startsWith("sk-")) return "openai";
+    return selectedProvider || "claude";
+  })();
 
   return {
     whatsappPhoneId:
@@ -731,6 +793,10 @@ function getEffectiveConfig(db) {
       db.connections.whatsappBusinessApi.verifyToken ||
       process.env.WHATSAPP_VERIFY_TOKEN ||
       "jc_advocacia_verify",
+    metaAppSecret:
+      db.connections.whatsappBusinessApi.appSecret ||
+      process.env.META_APP_SECRET ||
+      "",
     lawyerPersonalWhatsApp:
       db.connections.whatsappBusinessApi.lawyerPersonalWhatsApp ||
       process.env.LAWYER_PERSONAL_WHATSAPP ||
@@ -760,51 +826,139 @@ function getEffectiveConfig(db) {
       db.connections.financeiroPix.endpointUrl ||
       process.env.FINANCE_WEBHOOK_URL ||
       "",
-    aiProvider: (() => {
-      const key =
-        db.connections.openai.apiKey ||
-        process.env.ANTHROPIC_API_KEY ||
-        process.env.CLAUDE_API_KEY ||
-        process.env.APINEX_API_KEY ||
-        process.env.GEMINI_API_KEY ||
-        process.env.GROQ_API_KEY ||
-        process.env.OPENAI_API_KEY ||
-        "";
-      if (key.startsWith("sk-ant-")) return "claude";
-      if (key.startsWith("sk-apx-")) return "apinex";
-      if (key.startsWith("AIza")) return "gemini";
-      if (key.startsWith("gsk_")) return "groq";
-      if (key.startsWith("sk-")) return "openai";
-      return (
-        db.connections.openai.provider || process.env.AI_PROVIDER || "claude"
-      );
-    })(),
-    aiApiKey:
-      db.connections.openai.apiKey ||
-      process.env.ANTHROPIC_API_KEY ||
-      process.env.CLAUDE_API_KEY ||
-      process.env.APINEX_API_KEY ||
-      process.env.GEMINI_API_KEY ||
-      process.env.GROQ_API_KEY ||
-      process.env.OPENAI_API_KEY ||
-      "",
+    aiProvider: resolvedProvider,
+    aiApiKey: effectiveKey,
     aiModel: normalizedModel,
-    openAiKey:
-      db.connections.openai.apiKey ||
-      process.env.ANTHROPIC_API_KEY ||
-      process.env.CLAUDE_API_KEY ||
-      process.env.APINEX_API_KEY ||
-      process.env.GEMINI_API_KEY ||
-      process.env.GROQ_API_KEY ||
-      process.env.OPENAI_API_KEY ||
-      "",
-    openAiModel: normalizedModel,
+  };
+}
+
+/**
+ * Executa um teste real de geração de texto no provedor e modelo configurados.
+ */
+async function testAiProviderGeneration(cfg) {
+  const provider = cfg.aiProvider;
+  const apiKey = cfg.aiApiKey;
+
+  if (provider === "claude") {
+    const modelName = cfg.aiModel || "claude-haiku-5-5";
+    const payload = {
+      model: modelName,
+      max_tokens: 16,
+      messages: [{ role: "user", content: "Responda apenas: OK" }],
+    };
+    if (!modelName.includes("haiku-5-5")) {
+      payload.temperature = 0;
+    }
+    const resp = await fetch("https://api.anthropic.com/v1/messages", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-api-key": apiKey,
+        "anthropic-version": "2023-06-01",
+      },
+      body: JSON.stringify(payload),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (resp.ok) {
+      return {
+        ok: true,
+        provider: "claude",
+        model: modelName,
+        label: `Claude OK (${modelName})`,
+        message: `Claude (Anthropic) conectado e testado com sucesso no modelo ${modelName}!`,
+      };
+    }
+    return {
+      ok: false,
+      message: `Anthropic Claude recusou (${resp.status}): ${
+        data?.error?.message || "Verifique sua chave, nome do modelo ou créditos."
+      }`,
+    };
+  }
+
+  if (provider === "gemini") {
+    const modelName = cfg.aiModel || "gemini-2.5-flash";
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+      modelName
+    )}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const resp = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        contents: [{ role: "user", parts: [{ text: "Responda apenas: OK" }] }],
+        generationConfig: { maxOutputTokens: 12 },
+      }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (resp.ok) {
+      return {
+        ok: true,
+        provider: "gemini",
+        model: modelName,
+        label: `Gemini OK (${modelName})`,
+        message: `Google Gemini conectado e testado com sucesso no modelo ${modelName}!`,
+      };
+    }
+    return {
+      ok: false,
+      message: `Google Gemini recusou (${resp.status}): ${
+        data?.error?.message || "Verifique a chave ou o nome do modelo (ex.: gemini-2.5-flash)."
+      }`,
+    };
+  }
+
+  const isApinex = provider === "apinex";
+  const isGroq = provider === "groq";
+  const endpoint = isApinex
+    ? "https://api.apinex.bond/v1/chat/completions"
+    : isGroq
+    ? "https://api.groq.com/openai/v1/chat/completions"
+    : "https://api.openai.com/v1/chat/completions";
+  const providerLabel = isApinex ? "APInex" : isGroq ? "Groq" : "OpenAI";
+  const modelName =
+    cfg.aiModel ||
+    (isApinex
+      ? "free/claude-sonnet-4.6"
+      : isGroq
+      ? "llama-3.3-70b-versatile"
+      : "gpt-4o-mini");
+
+  const resp = await fetch(endpoint, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify({
+      model: modelName,
+      max_tokens: 16,
+      messages: [{ role: "user", content: "Responda apenas: OK" }],
+    }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (resp.ok) {
+    return {
+      ok: true,
+      provider,
+      model: modelName,
+      label: `${providerLabel} OK (${modelName})`,
+      message: `${providerLabel} conectado e testado com sucesso no modelo ${modelName}!`,
+    };
+  }
+  const extraHint = isApinex
+    ? " (Confirme se clicou no Check-in Diário hoje no painel apinex.bond ou teste o modelo free/gpt-6-luna.)"
+    : "";
+  return {
+    ok: false,
+    message: `${providerLabel} recusou (${resp.status}): ${
+      data?.error?.message || "Modelo indisponível ou chave inválida."
+    }${extraHint}`,
   };
 }
 
 /**
  * Chamada unificada aos provedores de IA (Anthropic Claude, APInex, Google Gemini, Groq ou OpenAI),
- * injetando o treinamento personalizado do escritório da Dra. Jancieli.
+ * injetando o treinamento personalizado do escritório e registrando avisos visíveis em caso de falha.
  */
 async function callOpenAI(db, { systemPrompt, userPrompt, temperature = 0.35 }) {
   const cfg = getEffectiveConfig(db);
@@ -839,7 +993,13 @@ async function callOpenAI(db, { systemPrompt, userPrompt, temperature = 0.35 }) 
         body: JSON.stringify(payload),
       });
       if (!resp.ok) {
-        console.error(`Claude (${modelId}) erro:`, resp.status);
+        const errBody = await resp.json().catch(() => ({}));
+        const reason = errBody?.error?.message || `HTTP ${resp.status}`;
+        console.error(`Claude (${modelId}) erro:`, reason);
+        addLog(
+          db,
+          `Aviso IA (Claude / ${modelId}): ${reason}. Resposta padrão utilizada.`
+        );
         return null;
       }
       const data = await resp.json();
@@ -849,14 +1009,15 @@ async function callOpenAI(db, { systemPrompt, userPrompt, temperature = 0.35 }) 
       return textBlock?.text?.trim() || null;
     }
 
-    // 2. Provedor Google Gemini (AI Studio - Grátis: gemini-3.5-flash-lite / gemini-3.8-flash)
+    // 2. Provedor Google Gemini (AI Studio - Grátis: gemini-2.5-flash / gemini-2.5-flash-lite)
     if (cfg.aiProvider === "gemini") {
-      const primaryModel = cfg.aiModel || "gemini-3.5-flash-lite";
+      const primaryModel = cfg.aiModel || "gemini-2.5-flash";
       const candidates =
-        primaryModel === "gemini-3.5-flash-lite"
-          ? ["gemini-3.5-flash-lite"]
-          : [primaryModel, "gemini-3.5-flash-lite"];
+        primaryModel === "gemini-2.5-flash"
+          ? ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
+          : [primaryModel, "gemini-2.5-flash"];
 
+      let lastReason = "";
       for (const modelId of candidates) {
         const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
           modelId
@@ -875,9 +1036,15 @@ async function callOpenAI(db, { systemPrompt, userPrompt, temperature = 0.35 }) 
           const text = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
           if (text) return text;
         } else {
-          console.error(`Gemini (${modelId}) erro:`, resp.status);
+          const errBody = await resp.json().catch(() => ({}));
+          lastReason = errBody?.error?.message || `HTTP ${resp.status}`;
+          console.error(`Gemini (${modelId}) erro:`, lastReason);
         }
       }
+      addLog(
+        db,
+        `Aviso IA (Gemini): ${lastReason || "falha na resposta"}. Resposta padrão utilizada.`
+      );
       return null;
     }
 
@@ -901,6 +1068,7 @@ async function callOpenAI(db, { systemPrompt, userPrompt, temperature = 0.35 }) 
         ? [primaryModel, "free/gpt-6-luna"]
         : [primaryModel];
 
+    let lastReason = "";
     for (const modelId of candidateModels) {
       const resp = await fetch(endpoint, {
         method: "POST",
@@ -922,15 +1090,29 @@ async function callOpenAI(db, { systemPrompt, userPrompt, temperature = 0.35 }) 
         const text = data?.choices?.[0]?.message?.content?.trim();
         if (text) return text;
       } else {
+        const errBody = await resp.json().catch(() => ({}));
+        lastReason = errBody?.error?.message || `HTTP ${resp.status}`;
         console.error(
           `IA (${cfg.aiProvider} - ${modelId}) API erro:`,
-          resp.status
+          lastReason
         );
       }
     }
+    addLog(
+      db,
+      `Aviso IA (${cfg.aiProvider.toUpperCase()}): ${
+        lastReason || "limite atingido ou check-in pendente"
+      }. Resposta padrão utilizada.`
+    );
     return null;
   } catch (err) {
     console.error("Erro de rede Motor de IA:", err?.message || err);
+    addLog(
+      db,
+      `Aviso IA (${cfg.aiProvider}): falha de rede (${
+        err?.message || "timeout"
+      }). Resposta padrão utilizada.`
+    );
     return null;
   }
 }
@@ -1297,34 +1479,45 @@ async function runTrafficManagerAgent(db) {
       );
 
     if (isExpensive && !alreadyPausedOrQueued) {
-      cmp.status = "Custo Alto — Aguardando Aprovação";
-      db.approvals.unshift({
-        id: `apr-cmp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        actionType: "pause_meta_ad",
-        category: "Marketing • Tráfego",
-        agent: "Gestor de Tráfego IA",
-        title: `Cortar anúncio caro — ${cmp.adName}`,
-        targetContact: cmp.adName,
-        proposedAction: `Pausar anúncio "${cmp.adName}" no Meta Ads. Investido: ${formatBRL(
-          cmp.spend
-        )} | Leads: ${cmp.leads} | Contratos fechados: ${
-          cmp.closedDeals
-        } (limite alvo: ${formatBRL(maxCost)}).`,
-        payloadSummary: `Receita cruzada: ${formatBRL(
-          cmp.revenueGenerated || 0
-        )} • ID Meta: ${cmp.externalAdId || "manual"}`,
-        status: "pendente",
-        createdAt: nowTimeLabel(),
-        campaignId: cmp.id,
-        externalAdId: cmp.externalAdId || "",
-      });
-      queuedCuts += 1;
+      if (db.strictApprovalMode) {
+        cmp.status = "Custo Alto — Aguardando Aprovação";
+        db.approvals.unshift({
+          id: `apr-cmp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          actionType: "pause_meta_ad",
+          category: "Marketing • Tráfego",
+          agent: "Gestor de Tráfego IA",
+          title: `Cortar anúncio caro — ${cmp.adName}`,
+          targetContact: cmp.adName,
+          proposedAction: `Pausar anúncio "${cmp.adName}" no Meta Ads. Investido: ${formatBRL(
+            cmp.spend
+          )} | Leads: ${cmp.leads} | Contratos fechados: ${
+            cmp.closedDeals
+          } (limite alvo: ${formatBRL(maxCost)}).`,
+          payloadSummary: `Receita cruzada: ${formatBRL(
+            cmp.revenueGenerated || 0
+          )} • ID Meta: ${cmp.externalAdId || "manual"}`,
+          status: "pendente",
+          createdAt: nowTimeLabel(),
+          campaignId: cmp.id,
+          externalAdId: cmp.externalAdId || "",
+        });
+        queuedCuts += 1;
+      } else {
+        const adRes = await pauseMetaAd(db, cmp.externalAdId);
+        cmp.status = adRes.paused
+          ? "Pausado no Meta Ads (Modo Flex)"
+          : "Pausado no Painel (Modo Flex)";
+        addLog(
+          db,
+          `Gestor de Tráfego IA pausou "${cmp.adName}" diretamente (Modo Flex).`
+        );
+      }
     }
   }
 
   addLog(
     db,
-    `Gestor de Tráfego IA cruzou ${db.campaigns.length} anúncios com vendas fechadas (${queuedCuts} cortes sugeridos para aprovação).`
+    `Gestor de Tráfego IA cruzou ${db.campaigns.length} anúncios com vendas fechadas (${queuedCuts} cortes na fila de aprovação).`
   );
 
   return { syncedFromMeta: syncResult.synced, syncNote: syncResult.reason || "OK", queuedCuts };
@@ -1385,26 +1578,31 @@ Responda em JSON válido com o formato:
     slides,
     caption,
     summary: slides.join(" | "),
-    status: "Aguardando Aprovação",
+    status: db.strictApprovalMode ? "Aguardando Aprovação" : "Liberado (Modo Flex)",
     createdAt: nowTimeLabel(),
   };
 
   db.carousels.unshift(carousel);
-  db.approvals.unshift({
-    id: `apr-car-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-    actionType: "social_carousel",
-    category: "Marketing • Social Media",
-    agent: "Social Media IA",
-    title: `Aprovar carrossel — "${cleanTopic}" (${slides.length} slides)`,
-    targetContact: "Instagram / Redes Sociais (Ética OAB)",
-    proposedAction: `${slides.join("\n")}\n\nLegenda: ${caption}`,
-    payloadSummary: `6 slides prontos • Revisão ética OAB`,
-    status: "pendente",
-    createdAt: nowTimeLabel(),
-    carouselId: carId,
-  });
 
-  addLog(db, `Social Media IA entregou carrossel "${cleanTopic}" para aprovação.`);
+  if (db.strictApprovalMode) {
+    db.approvals.unshift({
+      id: `apr-car-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      actionType: "social_carousel",
+      category: "Marketing • Social Media",
+      agent: "Social Media IA",
+      title: `Aprovar carrossel — "${cleanTopic}" (${slides.length} slides)`,
+      targetContact: "Instagram / Redes Sociais (Ética OAB)",
+      proposedAction: `${slides.join("\n")}\n\nLegenda: ${caption}`,
+      payloadSummary: `6 slides prontos • Revisão ética OAB`,
+      status: "pendente",
+      createdAt: nowTimeLabel(),
+      carouselId: carId,
+    });
+    addLog(db, `Social Media IA entregou carrossel "${cleanTopic}" para aprovação.`);
+  } else {
+    addLog(db, `Social Media IA gerou carrossel "${cleanTopic}" (Modo Flex).`);
+  }
+
   return carousel;
 }
 
@@ -1426,7 +1624,7 @@ function computeCashSummary(db) {
   return { entradas, saidas, emCobranca, saldoDia };
 }
 
-function runMorningFinanceAgent(db) {
+async function runMorningFinanceAgent(db) {
   const today = todayIsoBrazil();
   const cfg = getEffectiveConfig(db);
   const summary = computeCashSummary(db);
@@ -1441,7 +1639,8 @@ function runMorningFinanceAgent(db) {
     const isUnpaidCollection =
       tx.type === "cobrança" &&
       tx.status !== "pago" &&
-      tx.status !== "aprovado_para_envio";
+      tx.status !== "aprovado_para_envio" &&
+      tx.status !== "enviado";
     const isOverdue = !tx.dueDate || tx.dueDate <= today;
     const alreadyQueued = db.approvals.some(
       (a) => a.transactionId === tx.id && a.status === "pendente"
@@ -1458,24 +1657,38 @@ function runMorningFinanceAgent(db) {
         tx.amount
       )}.${pixText} Caso já tenha efetuado o pagamento, por favor nos encaminhe o comprovante.`;
 
-      tx.status = "aguardando_aprovacao";
-      db.approvals.unshift({
-        id: `apr-fin-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        actionType: "whatsapp_collection",
-        category: "Financeiro • Cobrança",
-        agent: "Financeiro IA",
-        title: `Cobrança em atraso — ${tx.client} (${formatBRL(tx.amount)})`,
-        targetContact: `${tx.client}${tx.phone ? ` (${tx.phone})` : ""}`,
-        proposedAction: message,
-        payloadSummary: `Valor: ${formatBRL(tx.amount)} • Vencimento: ${
-          tx.dueDate || "Em atraso"
-        }`,
-        status: "pendente",
-        createdAt: nowTimeLabel(),
-        transactionId: tx.id,
-        toPhone: tx.phone || "",
-      });
-      queuedCollections += 1;
+      if (db.strictApprovalMode) {
+        tx.status = "aguardando_aprovacao";
+        db.approvals.unshift({
+          id: `apr-fin-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          actionType: "whatsapp_collection",
+          category: "Financeiro • Cobrança",
+          agent: "Financeiro IA",
+          title: `Cobrança em atraso — ${tx.client} (${formatBRL(tx.amount)})`,
+          targetContact: `${tx.client}${tx.phone ? ` (${tx.phone})` : ""}`,
+          proposedAction: message,
+          payloadSummary: `Valor: ${formatBRL(tx.amount)} • Vencimento: ${
+            tx.dueDate || "Em atraso"
+          }`,
+          status: "pendente",
+          createdAt: nowTimeLabel(),
+          transactionId: tx.id,
+          toPhone: tx.phone || "",
+        });
+        queuedCollections += 1;
+      } else {
+        const wa = await sendWhatsAppMessage(db, {
+          toPhone: tx.phone,
+          text: message,
+        });
+        tx.status = wa.sent ? "enviado" : "aguardando_aprovacao";
+        addLog(
+          db,
+          `Cobrança para ${tx.client} (${formatBRL(tx.amount)}) processada no Modo Flex (${
+            wa.sent ? "WhatsApp enviado" : wa.reason
+          }).`
+        );
+      }
     }
   }
 
@@ -1527,7 +1740,12 @@ function buildMorningBriefText(db) {
     lines.push(...recent.map((l) => `  • ${l.time} - ${l.text}`));
   }
 
-  lines.push(``, `Lembrete: nada sai externamente sem a sua aprovação no painel.`);
+  lines.push(
+    ``,
+    db.strictApprovalMode
+      ? `Lembrete: nada sai externamente sem a sua aprovação no painel.`
+      : `Modo Flex ativo: respostas e cobranças estão configuradas para envio direto.`
+  );
   return lines.join("\n");
 }
 
@@ -1556,9 +1774,12 @@ async function sendMorningBriefToLawyer(db) {
 }
 
 /**
- * Agendador Matinal Automático (verifica a cada 60 segundos se chegou a hora configurada no Brasil).
+ * Agendador Matinal Automático (executa no intervalo de 60s e também no despertar da Render).
  */
+let morningAutomationRunning = false;
 async function checkDailyMorningAutomation() {
+  if (morningAutomationRunning) return;
+  morningAutomationRunning = true;
   try {
     const db = loadDatabase();
     const today = todayIsoBrazil();
@@ -1567,12 +1788,14 @@ async function checkDailyMorningAutomation() {
 
     if (db.lastMorningAutomationDate !== today && hourNow >= targetHour) {
       db.lastMorningAutomationDate = today;
-      runMorningFinanceAgent(db);
+      await runMorningFinanceAgent(db);
       await sendMorningBriefToLawyer(db);
       saveDatabase(db);
     }
   } catch (err) {
     console.error("Erro no agendador matinal:", err);
+  } finally {
+    morningAutomationRunning = false;
   }
 }
 
@@ -1581,7 +1804,8 @@ setInterval(checkDailyMorningAutomation, 60 * 1000);
 /* ============================================================================
    ROTAS PÚBLICAS (HEALTH, LOGIN E WEBHOOK META)
 ============================================================================ */
-app.get("/health", (_req, res) => {
+app.get("/health", async (_req, res) => {
+  await checkDailyMorningAutomation();
   const db = loadDatabase();
   const cfg = getEffectiveConfig(db);
   res.json({
@@ -1596,6 +1820,7 @@ app.get("/health", (_req, res) => {
     whatsappConfigured: Boolean(cfg.whatsappToken && cfg.whatsappPhoneId),
     aiConfigured: Boolean(cfg.aiApiKey),
     aiProvider: cfg.aiProvider,
+    aiModel: cfg.aiModel,
     calendarConfigured: Boolean(cfg.calendarToken || cfg.calendarWebhookUrl),
     metaAdsConfigured: Boolean(cfg.metaAdAccountId && cfg.metaAdsToken),
   });
@@ -1641,6 +1866,23 @@ app.get("/webhook/whatsapp", (req, res) => {
 // Recebimento de mensagens reais do WhatsApp Business (Meta Cloud API)
 app.post("/webhook/whatsapp", async (req, res) => {
   const db = loadDatabase();
+  const cfg = getEffectiveConfig(db);
+
+  // 1. Valida assinatura X-Hub-Signature-256 se o App Secret da Meta estiver configurado
+  if (cfg.metaAppSecret && req.rawBody) {
+    const signatureHeader = String(req.headers["x-hub-signature-256"] || "");
+    const expectedSig =
+      "sha256=" +
+      crypto
+        .createHmac("sha256", cfg.metaAppSecret)
+        .update(req.rawBody)
+        .digest("hex");
+    const sigBuf = Buffer.from(signatureHeader);
+    const expBuf = Buffer.from(expectedSig);
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+      return res.status(401).json({ ok: false, error: "Assinatura Meta inválida." });
+    }
+  }
 
   try {
     const entries = Array.isArray(req.body?.entry) ? req.body.entry : [];
@@ -1665,6 +1907,7 @@ app.post("/webhook/whatsapp", async (req, res) => {
             const matched = contactsMeta.find((c) => c.wa_id === m.from);
             const adReferral = m.referral?.headline || m.referral?.source_id || "";
             return {
+              wamid: m.id || "",
               phone: m.from,
               name: matched?.profile?.name || `Contato ${m.from}`,
               adSource: adReferral
@@ -1680,6 +1923,7 @@ app.post("/webhook/whatsapp", async (req, res) => {
         : req.body?.phone && req.body?.text
         ? [
             {
+              wamid: req.body?.id ? String(req.body.id) : "",
               phone: String(req.body.phone),
               name: String(req.body.name || `Contato ${req.body.phone}`),
               adSource: String(req.body.adSource || "WhatsApp Business"),
@@ -1688,7 +1932,25 @@ app.post("/webhook/whatsapp", async (req, res) => {
           ]
         : [];
 
+    if (!Array.isArray(db.processedMessageIds)) {
+      db.processedMessageIds = [];
+    }
+
+    let processedCount = 0;
+
     for (const msg of incomingList) {
+      // 2. Ignora reenvios duplicados da Meta com o mesmo wamid
+      if (msg.wamid) {
+        if (db.processedMessageIds.includes(msg.wamid)) {
+          continue;
+        }
+        db.processedMessageIds.push(msg.wamid);
+        if (db.processedMessageIds.length > 500) {
+          db.processedMessageIds = db.processedMessageIds.slice(-500);
+        }
+      }
+
+      processedCount += 1;
       const normalized = normalizePhone(msg.phone);
       let client = db.clients.find((c) => normalizePhone(c.phone) === normalized);
       const isExistingActiveClient = Boolean(
@@ -1709,6 +1971,8 @@ app.post("/webhook/whatsapp", async (req, res) => {
           proposedSlotEndIso: "",
           lastReplyDraft: "",
           lastContactDate: todayIsoBrazil(),
+          postSaleCompleted: false,
+          lastPostSaleDate: null,
           history: [],
         };
         db.clients.unshift(client);
@@ -1728,24 +1992,44 @@ app.post("/webhook/whatsapp", async (req, res) => {
           messageText: msg.text,
         });
         client.lastReplyDraft = reply;
-        db.approvals.unshift({
-          id: `apr-atd-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          actionType: "whatsapp_reply",
-          category: "Atendimento • Cliente Ativo",
-          agent: "Atendimento & Pós-Venda IA",
-          title: `Responder cliente — ${client.name}`,
-          targetContact: `${client.name} (${client.phone})`,
-          proposedAction: reply,
-          payloadSummary: `Histórico completo carregado (${client.history.length} mensagens) • ${client.area}`,
-          status: "pendente",
-          createdAt: nowTimeLabel(),
-          clientId: client.id,
-          toPhone: client.phone,
-        });
-        addLog(
-          db,
-          `Mensagem de cliente ativo ${client.name} analisada pelo Atendimento IA e enviada para aprovação.`
-        );
+
+        if (db.strictApprovalMode) {
+          db.approvals.unshift({
+            id: `apr-atd-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            actionType: "whatsapp_reply",
+            category: "Atendimento • Cliente Ativo",
+            agent: "Atendimento & Pós-Venda IA",
+            title: `Responder cliente — ${client.name}`,
+            targetContact: `${client.name} (${client.phone})`,
+            proposedAction: reply,
+            payloadSummary: `Histórico completo carregado (${client.history.length} mensagens) • ${client.area}`,
+            status: "pendente",
+            createdAt: nowTimeLabel(),
+            clientId: client.id,
+            toPhone: client.phone,
+          });
+          addLog(
+            db,
+            `Mensagem de cliente ativo ${client.name} analisada pelo Atendimento IA e enviada para aprovação.`
+          );
+        } else {
+          const wa = await sendWhatsAppMessage(db, {
+            toPhone: client.phone,
+            text: reply,
+          });
+          client.history.push({
+            id: `h-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            sender: "atendimento (direto)",
+            time: nowTimeLabel(),
+            text: reply,
+          });
+          addLog(
+            db,
+            `Atendimento IA respondeu ${client.name} diretamente (${
+              wa.sent ? "WhatsApp enviado" : wa.reason
+            }).`
+          );
+        }
       } else {
         const sdr = await runSdrAgent(db, {
           messageText: msg.text,
@@ -1754,38 +2038,65 @@ app.post("/webhook/whatsapp", async (req, res) => {
           history: client.history,
         });
         client.area = sdr.area;
-        client.stage = "Qualificado • Agenda Proposta";
         client.proposedSlot = sdr.slot.label;
         client.proposedSlotStartIso = sdr.slot.startIso;
         client.proposedSlotEndIso = sdr.slot.endIso;
         client.lastReplyDraft = sdr.draftReply;
 
-        db.approvals.unshift({
-          id: `apr-sdr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          actionType: "whatsapp_and_calendar",
-          category: "SDR & Agendamento",
-          agent: "SDR de IA (Qualificador + Agendador)",
-          title: `Responder & agendar — ${client.name} (${sdr.area})`,
-          targetContact: `${client.name} (${client.phone})`,
-          proposedAction: sdr.draftReply,
-          payloadSummary: `Área: ${sdr.area} • Urgência: ${sdr.urgency} • Agenda: ${sdr.slot.label}`,
-          status: "pendente",
-          createdAt: nowTimeLabel(),
-          clientId: client.id,
-          toPhone: client.phone,
-          proposedSlot: sdr.slot.label,
-          proposedSlotStartIso: sdr.slot.startIso,
-          proposedSlotEndIso: sdr.slot.endIso,
-        });
-        addLog(
-          db,
-          `Lead ${client.name} (${sdr.area}) qualificado pelo SDR IA com proposta de agenda para aprovação.`
-        );
+        if (db.strictApprovalMode) {
+          client.stage = "Qualificado • Agenda Proposta";
+          db.approvals.unshift({
+            id: `apr-sdr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            actionType: "whatsapp_and_calendar",
+            category: "SDR & Agendamento",
+            agent: "SDR de IA (Qualificador + Agendador)",
+            title: `Responder & agendar — ${client.name} (${sdr.area})`,
+            targetContact: `${client.name} (${client.phone})`,
+            proposedAction: sdr.draftReply,
+            payloadSummary: `Área: ${sdr.area} • Urgência: ${sdr.urgency} • Agenda: ${sdr.slot.label}`,
+            status: "pendente",
+            createdAt: nowTimeLabel(),
+            clientId: client.id,
+            toPhone: client.phone,
+            proposedSlot: sdr.slot.label,
+            proposedSlotStartIso: sdr.slot.startIso,
+            proposedSlotEndIso: sdr.slot.endIso,
+          });
+          addLog(
+            db,
+            `Lead ${client.name} (${sdr.area}) qualificado pelo SDR IA com proposta de agenda para aprovação.`
+          );
+        } else {
+          client.stage = "Reunião Confirmada";
+          const wa = await sendWhatsAppMessage(db, {
+            toPhone: client.phone,
+            text: sdr.draftReply,
+          });
+          const cal = await createCalendarEvent(db, {
+            summary: `Triagem Jurídica — ${client.name}`,
+            description: `Área: ${sdr.area} • Telefone: ${client.phone}`,
+            startIso: sdr.slot.startIso,
+            endIso: sdr.slot.endIso,
+          });
+          client.history.push({
+            id: `h-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            sender: "sdr (direto)",
+            time: nowTimeLabel(),
+            text: sdr.draftReply,
+          });
+          addLog(
+            db,
+            `Lead ${client.name} atendido pelo SDR IA em Modo Flex (${
+              wa.sent ? "WhatsApp enviado" : wa.reason
+            } • ${cal.created ? "Agenda criada" : cal.reason}).`
+          );
+        }
       }
     }
 
+    await checkDailyMorningAutomation();
     saveDatabase(db);
-    return res.status(200).json({ ok: true, processed: incomingList.length });
+    return res.status(200).json({ ok: true, processed: processedCount });
   } catch (err) {
     console.error("Erro no webhook WhatsApp:", err);
     return res.status(500).json({ ok: false, error: "Erro ao processar webhook." });
@@ -1799,6 +2110,7 @@ app.get("/api/state", requireAuth, async (_req, res) => {
   if (isSupabaseConfigured() && !supabaseSynced) {
     await initDatabase();
   }
+  await checkDailyMorningAutomation();
   const db = loadDatabase();
   return res.json(sanitizeStateForClient(db));
 });
@@ -1815,6 +2127,12 @@ app.patch("/api/settings", requireAuth, (req, res) => {
 
   if (typeof strictApprovalMode === "boolean") {
     db.strictApprovalMode = strictApprovalMode;
+    addLog(
+      db,
+      strictApprovalMode
+        ? "Modo de Aprovação Obrigatória ATIVADO (nada sai sem aprovação)."
+        : "Modo Flex ATIVADO (envios e agendamentos diretos)."
+    );
   }
   if (morningBriefHour !== undefined) {
     db.settings.morningBriefHour = Math.max(0, Math.min(23, Number(morningBriefHour) || 8));
@@ -1845,9 +2163,9 @@ app.post("/api/connections", requireAuth, (req, res) => {
   const updated = { ...current };
 
   for (const [k, v] of Object.entries(fields)) {
-    if (["label", "hasAccessToken", "hasApiKey"].includes(k)) continue;
+    if (["label", "hasAccessToken", "hasApiKey", "hasAppSecret"].includes(k)) continue;
     if (
-      ["accessToken", "apiKey"].includes(k) &&
+      ["accessToken", "apiKey", "appSecret"].includes(k) &&
       typeof v === "string" &&
       v.includes("••••")
     ) {
@@ -1877,11 +2195,45 @@ app.post("/api/connections", requireAuth, (req, res) => {
   return res.json({ ok: true, state: sanitizeStateForClient(db) });
 });
 
-// Teste real de conectividade com cada plataforma externa
+// Teste real de conectividade (valida antes de sobrescrever credenciais salvas)
 app.post("/api/connections/:key/test", requireAuth, async (req, res) => {
   const db = loadDatabase();
   const { key } = req.params;
-  const cfg = getEffectiveConfig(db);
+  if (!db.connections[key]) {
+    return res.status(404).json({ ok: false, message: "Conexão não encontrada." });
+  }
+
+  // Monta cópia temporária com o rascunho recebido sem salvar nada antes do teste passar
+  const draftFields =
+    req.body?.fields && typeof req.body.fields === "object" ? req.body.fields : {};
+  const candidateConn = { ...db.connections[key] };
+  for (const [k, v] of Object.entries(draftFields)) {
+    if (["label", "hasAccessToken", "hasApiKey", "hasAppSecret", "connected"].includes(k)) {
+      continue;
+    }
+    if (
+      ["accessToken", "apiKey", "appSecret"].includes(k) &&
+      typeof v === "string" &&
+      v.includes("••••")
+    ) {
+      continue;
+    }
+    candidateConn[k] = v;
+  }
+
+  const tempDb = hydrateDatabase(JSON.parse(JSON.stringify(db)));
+  tempDb.connections[key] = candidateConn;
+  const cfg = getEffectiveConfig(tempDb);
+
+  const commitTestedConnection = (lastSyncLabel) => {
+    db.connections[key] = {
+      ...candidateConn,
+      connected: true,
+      lastSync: lastSyncLabel,
+    };
+    addLog(db, `Conexão testada e aprovada: "${db.connections[key].label}".`);
+    saveDatabase(db);
+  };
 
   if (key === "whatsappBusinessApi") {
     if (!cfg.whatsappPhoneId || !cfg.whatsappToken) {
@@ -1897,9 +2249,7 @@ app.post("/api/connections/:key/test", requireAuth, async (req, res) => {
       );
       const data = await resp.json().catch(() => ({}));
       if (resp.ok) {
-        db.connections.whatsappBusinessApi.connected = true;
-        db.connections.whatsappBusinessApi.lastSync = `Testado OK às ${nowTimeLabel()}`;
-        saveDatabase(db);
+        commitTestedConnection(`Testado OK às ${nowTimeLabel()}`);
         return res.json({
           ok: true,
           message: `WhatsApp conectado! Número verificado: ${
@@ -1928,9 +2278,7 @@ app.post("/api/connections/:key/test", requireAuth, async (req, res) => {
         );
         const data = await resp.json().catch(() => ({}));
         if (resp.ok) {
-          db.connections.googleCalendar.connected = true;
-          db.connections.googleCalendar.lastSync = `Testado OK às ${nowTimeLabel()}`;
-          saveDatabase(db);
+          commitTestedConnection(`Testado OK às ${nowTimeLabel()}`);
           return res.json({
             ok: true,
             message: `Google Calendar conectado: ${data.summary || cfg.calendarId}`,
@@ -1946,9 +2294,7 @@ app.post("/api/connections/:key/test", requireAuth, async (req, res) => {
       }
     }
     if (cfg.calendarWebhookUrl) {
-      db.connections.googleCalendar.connected = true;
-      db.connections.googleCalendar.lastSync = `Webhook salvo às ${nowTimeLabel()}`;
-      saveDatabase(db);
+      commitTestedConnection(`Webhook salvo às ${nowTimeLabel()}`);
       return res.json({
         ok: true,
         message: "URL de integração de agenda salva e pronta para receber eventos aprovados.",
@@ -1962,11 +2308,11 @@ app.post("/api/connections/:key/test", requireAuth, async (req, res) => {
   }
 
   if (key === "adsMeta") {
-    const sync = await fetchMetaAdsCampaigns(db);
+    const sync = await fetchMetaAdsCampaigns(tempDb);
     if (sync.synced) {
-      db.connections.adsMeta.connected = true;
-      db.connections.adsMeta.lastSync = `Conectado (${sync.items.length} anúncios) às ${nowTimeLabel()}`;
-      saveDatabase(db);
+      commitTestedConnection(
+        `Conectado (${sync.items.length} anúncios) às ${nowTimeLabel()}`
+      );
       return res.json({
         ok: true,
         message: `Meta Ads conectado! ${sync.items.length} anúncio(s) encontrado(s) nos últimos 30 dias.`,
@@ -1985,102 +2331,20 @@ app.post("/api/connections/:key/test", requireAuth, async (req, res) => {
       });
     }
     try {
-      if (cfg.aiProvider === "claude") {
-        const modelName = cfg.aiModel || "claude-haiku-5-5";
-        const resp = await fetch("https://api.anthropic.com/v1/messages", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "x-api-key": cfg.aiApiKey,
-            "anthropic-version": "2023-06-01",
-          },
-          body: JSON.stringify({
-            model: modelName,
-            max_tokens: 16,
-            messages: [{ role: "user", content: "Responda apenas: OK" }],
-          }),
-        });
-        const errData = resp.ok ? null : await resp.json().catch(() => ({}));
-        if (resp.ok) {
-          db.connections.openai.connected = true;
-          db.connections.openai.provider = "claude";
-          db.connections.openai.model = modelName;
-          db.connections.openai.lastSync = `Claude OK (${modelName}) às ${nowTimeLabel()}`;
-          saveDatabase(db);
-          return res.json({
-            ok: true,
-            message: `Claude (Anthropic) conectado com sucesso (modelo ${modelName})!`,
-            state: sanitizeStateForClient(db),
-          });
-        }
-        return res.json({
-          ok: false,
-          message: `Anthropic Claude recusou (${resp.status}): ${
-            errData?.error?.message || "Verifique sua chave e créditos em platform.claude.com."
-          }`,
-        });
-      }
-
-      if (cfg.aiProvider === "gemini") {
-        const modelName = cfg.aiModel || "gemini-3.5-flash-lite";
-        const resp = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(
-            cfg.aiApiKey
-          )}`
-        );
-        if (resp.ok) {
-          db.connections.openai.connected = true;
-          db.connections.openai.provider = "gemini";
-          db.connections.openai.model = modelName;
-          db.connections.openai.lastSync = `Gemini OK (${modelName}) às ${nowTimeLabel()}`;
-          saveDatabase(db);
-          return res.json({
-            ok: true,
-            message: `Google Gemini conectado com sucesso (modelo ${modelName})!`,
-            state: sanitizeStateForClient(db),
-          });
-        }
-        return res.json({
-          ok: false,
-          message: `Google Gemini recusou a chave (HTTP ${resp.status}). Confira no AI Studio.`,
-        });
-      }
-
-      const isApinex = cfg.aiProvider === "apinex";
-      const isGroq = cfg.aiProvider === "groq";
-      const modelsUrl = isApinex
-        ? "https://api.apinex.bond/v1/models"
-        : isGroq
-        ? "https://api.groq.com/openai/v1/models"
-        : "https://api.openai.com/v1/models";
-      const providerLabel = isApinex ? "APInex" : isGroq ? "Groq" : "OpenAI";
-      const providerKey = isApinex ? "apinex" : isGroq ? "groq" : "openai";
-      const modelName =
-        cfg.aiModel ||
-        (isApinex
-          ? "free/claude-sonnet-4.6"
-          : isGroq
-          ? "llama-3.3-70b-versatile"
-          : "gpt-4o-mini");
-
-      const resp = await fetch(modelsUrl, {
-        headers: { Authorization: `Bearer ${cfg.aiApiKey}` },
-      });
-      if (resp.ok) {
-        db.connections.openai.connected = true;
-        db.connections.openai.provider = providerKey;
-        db.connections.openai.model = modelName;
-        db.connections.openai.lastSync = `${providerLabel} OK (${modelName}) às ${nowTimeLabel()}`;
-        saveDatabase(db);
+      const aiTest = await testAiProviderGeneration(cfg);
+      if (aiTest.ok) {
+        candidateConn.provider = aiTest.provider;
+        candidateConn.model = aiTest.model;
+        commitTestedConnection(`${aiTest.label} às ${nowTimeLabel()}`);
         return res.json({
           ok: true,
-          message: `${providerLabel} conectado com sucesso (modelo ${modelName})!`,
+          message: aiTest.message,
           state: sanitizeStateForClient(db),
         });
       }
       return res.json({
         ok: false,
-        message: `${providerLabel} recusou a chave (HTTP ${resp.status}).`,
+        message: aiTest.message,
       });
     } catch (err) {
       return res.json({ ok: false, message: `Erro de rede: ${err.message}` });
@@ -2094,9 +2358,7 @@ app.post("/api/connections/:key/test", requireAuth, async (req, res) => {
         message: "Informe a chave PIX ou URL financeira para ativar.",
       });
     }
-    db.connections.financeiroPix.connected = true;
-    db.connections.financeiroPix.lastSync = `Validado às ${nowTimeLabel()}`;
-    saveDatabase(db);
+    commitTestedConnection(`Validado às ${nowTimeLabel()}`);
     return res.json({
       ok: true,
       message: "Financeiro / PIX configurado para as cobranças aprovadas.",
@@ -2131,7 +2393,9 @@ app.post("/api/clients", requireAuth, async (req, res) => {
     name: name.trim(),
     phone: String(phone || "").trim() || "WhatsApp Business",
     area: finalArea,
-    stage: "Qualificado • Agenda Proposta",
+    stage: db.strictApprovalMode
+      ? "Qualificado • Agenda Proposta"
+      : "Reunião Confirmada",
     adSource: String(adSource || "WhatsApp Business").trim(),
     dealValue: 0,
     proposedSlot: finalSlot,
@@ -2139,6 +2403,8 @@ app.post("/api/clients", requireAuth, async (req, res) => {
     proposedSlotEndIso: sdr.slot.endIso,
     lastReplyDraft: sdr.draftReply,
     lastContactDate: todayIsoBrazil(),
+    postSaleCompleted: false,
+    lastPostSaleDate: null,
     history: [
       {
         id: `h-${Date.now()}-1`,
@@ -2157,25 +2423,50 @@ app.post("/api/clients", requireAuth, async (req, res) => {
 
   db.clients.unshift(client);
 
-  db.approvals.unshift({
-    id: `apr-sdr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-    actionType: "whatsapp_and_calendar",
-    category: "SDR & Agendamento",
-    agent: "SDR de IA (Qualificador + Agendador)",
-    title: `Confirmar reunião — ${client.name} (${finalSlot})`,
-    targetContact: `${client.name} (${client.phone})`,
-    proposedAction: sdr.draftReply,
-    payloadSummary: `Área: ${finalArea} • Origem: ${client.adSource}`,
-    status: "pendente",
-    createdAt: nowTimeLabel(),
-    clientId,
-    toPhone: normalizePhone(phone),
-    proposedSlot: finalSlot,
-    proposedSlotStartIso: sdr.slot.startIso,
-    proposedSlotEndIso: sdr.slot.endIso,
-  });
+  if (db.strictApprovalMode) {
+    db.approvals.unshift({
+      id: `apr-sdr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      actionType: "whatsapp_and_calendar",
+      category: "SDR & Agendamento",
+      agent: "SDR de IA (Qualificador + Agendador)",
+      title: `Confirmar reunião — ${client.name} (${finalSlot})`,
+      targetContact: `${client.name} (${client.phone})`,
+      proposedAction: sdr.draftReply,
+      payloadSummary: `Área: ${finalArea} • Origem: ${client.adSource}`,
+      status: "pendente",
+      createdAt: nowTimeLabel(),
+      clientId,
+      toPhone: normalizePhone(phone),
+      proposedSlot: finalSlot,
+      proposedSlotStartIso: sdr.slot.startIso,
+      proposedSlotEndIso: sdr.slot.endIso,
+    });
+    addLog(db, `Lead ${client.name} (${finalArea}) registrado e encaminhado para aprovação.`);
+  } else {
+    const wa = await sendWhatsAppMessage(db, {
+      toPhone: normalizePhone(phone),
+      text: sdr.draftReply,
+    });
+    const cal = await createCalendarEvent(db, {
+      summary: `Triagem Jurídica — ${client.name}`,
+      description: `Área: ${finalArea} • Origem: ${client.adSource}`,
+      startIso: sdr.slot.startIso,
+      endIso: sdr.slot.endIso,
+    });
+    client.history.push({
+      id: `h-${Date.now()}-3`,
+      sender: "sdr (direto)",
+      time: nowTimeLabel(),
+      text: sdr.draftReply,
+    });
+    addLog(
+      db,
+      `Lead ${client.name} (${finalArea}) agendado diretamente no Modo Flex (${
+        wa.sent ? "WhatsApp enviado" : wa.reason
+      } • ${cal.created ? "Agenda criada" : cal.reason}).`
+    );
+  }
 
-  addLog(db, `Lead ${client.name} (${finalArea}) registrado e encaminhado para aprovação.`);
   saveDatabase(db);
   return res.status(201).json({ ok: true, client, state: sanitizeStateForClient(db) });
 });
@@ -2187,7 +2478,12 @@ app.patch("/api/clients/:id", requireAuth, (req, res) => {
   if (!client) return res.status(404).json({ ok: false, error: "Contato não encontrado." });
 
   const { stage, dealValue, adSource, area } = req.body || {};
-  if (stage) client.stage = String(stage);
+  if (stage) {
+    client.stage = String(stage);
+    client.lastContactDate = todayIsoBrazil();
+    // Permite um novo ciclo de pós-venda caso mude de etapa
+    client.postSaleCompleted = false;
+  }
   if (dealValue !== undefined) client.dealValue = Number(dealValue) || 0;
   if (adSource !== undefined) client.adSource = String(adSource);
   if (area !== undefined) client.area = String(area);
@@ -2198,6 +2494,22 @@ app.patch("/api/clients/:id", requireAuth, (req, res) => {
       client.dealValue ? ` (${formatBRL(client.dealValue)})` : ""
     }.`
   );
+  saveDatabase(db);
+  return res.json({ ok: true, state: sanitizeStateForClient(db) });
+});
+
+// Excluir contato individual do CRM
+app.delete("/api/clients/:id", requireAuth, (req, res) => {
+  const db = loadDatabase();
+  const target = db.clients.find((c) => c.id === req.params.id);
+  if (!target) {
+    return res.status(404).json({ ok: false, error: "Contato não encontrado." });
+  }
+  db.clients = db.clients.filter((c) => c.id !== req.params.id);
+  db.approvals = db.approvals.filter(
+    (a) => !(a.clientId === req.params.id && a.status === "pendente")
+  );
+  addLog(db, `Contato removido do CRM: ${target.name}.`);
   saveDatabase(db);
   return res.json({ ok: true, state: sanitizeStateForClient(db) });
 });
@@ -2221,7 +2533,7 @@ app.post("/api/clients/:id/ai-reply", requireAuth, async (req, res) => {
   return res.json({ ok: true, draft, state: sanitizeStateForClient(db) });
 });
 
-// Enviar resposta do cliente para fila de aprovação
+// Enviar resposta do cliente para fila de aprovação (ou direto se Modo Flex)
 app.post("/api/clients/:id/reply", requireAuth, async (req, res) => {
   const db = loadDatabase();
   const client = db.clients.find((c) => c.id === req.params.id);
@@ -2278,42 +2590,94 @@ app.post("/api/clients/:id/reply", requireAuth, async (req, res) => {
   return res.json({ ok: true, state: sanitizeStateForClient(db) });
 });
 
-// Rodar varredura do Agente de Pós-Venda
-app.post("/api/agents/pos-venda/run", requireAuth, async (_req, res) => {
+// Rodar varredura do Agente de Pós-Venda (respeitando postSaleDays e evitando duplicatas)
+app.post("/api/agents/pos-venda/run", requireAuth, async (req, res) => {
   const db = loadDatabase();
+  const today = todayIsoBrazil();
+  const postSaleDays = Math.max(1, Number(db.settings?.postSaleDays || 5));
+  const ignoreDays = Boolean(req.body?.ignoreDays);
   let queued = 0;
+  let skippedByDays = 0;
 
   for (const client of db.clients) {
-    const eligible = /confirmada|fechado|cliente ativo/i.test(client.stage || "");
+    const eligibleStage = /confirmada|fechado|cliente ativo/i.test(client.stage || "");
+    if (!eligibleStage) continue;
+
+    // Evita repetir pós-venda se já existe um pendente ou se já foi concluído para esta etapa
     const alreadyPending = db.approvals.some(
       (a) =>
         a.clientId === client.id &&
         a.category === "Pós-Venda" &&
         a.status === "pendente"
     );
-    if (eligible && !alreadyPending) {
-      const msg = `Olá ${client.name}, tudo bem? Passando em nome da Dra. Jancieli Conhaqui Advocacia para saber se restou alguma dúvida sobre o andamento do seu atendimento em ${client.area}. Seguimos à disposição!`;
+    const alreadyApprovedRecently =
+      Boolean(client.postSaleCompleted) ||
+      (client.lastPostSaleDate &&
+        daysBetweenIso(client.lastPostSaleDate, today) < postSaleDays * 3);
+
+    if (alreadyPending || alreadyApprovedRecently) continue;
+
+    const elapsedDays = daysBetweenIso(client.lastContactDate || today, today);
+    if (!ignoreDays && elapsedDays < postSaleDays) {
+      skippedByDays += 1;
+      continue;
+    }
+
+    const msg = `Olá ${client.name}, tudo bem? Passando em nome da Dra. Jancieli Conhaqui Advocacia para saber se restou alguma dúvida sobre o andamento do seu atendimento em ${client.area}. Seguimos à disposição!`;
+
+    if (db.strictApprovalMode) {
       db.approvals.unshift({
         id: `apr-pv-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         actionType: "whatsapp_reply",
         category: "Pós-Venda",
         agent: "Atendimento & Pós-Venda IA",
-        title: `Pós-venda — ${client.name}`,
+        title: `Pós-venda (${elapsedDays}d) — ${client.name}`,
         targetContact: `${client.name} (${client.phone})`,
         proposedAction: msg,
-        payloadSummary: `Acompanhamento de satisfação • Etapa: ${client.stage}`,
+        payloadSummary: `Prazo configurado: ${postSaleDays} dias • Etapa: ${client.stage}`,
         status: "pendente",
         createdAt: nowTimeLabel(),
         clientId: client.id,
         toPhone: normalizePhone(client.phone),
       });
       queued += 1;
+    } else {
+      const wa = await sendWhatsAppMessage(db, {
+        toPhone: client.phone,
+        text: msg,
+      });
+      client.postSaleCompleted = true;
+      client.lastPostSaleDate = today;
+      client.history.push({
+        id: `h-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        sender: "pós-venda (direto)",
+        time: nowTimeLabel(),
+        text: msg,
+      });
+      queued += 1;
+      addLog(
+        db,
+        `Pós-venda enviado diretamente para ${client.name} (${
+          wa.sent ? "WhatsApp enviado" : wa.reason
+        }).`
+      );
     }
   }
 
-  addLog(db, `Agente Pós-Venda preparou ${queued} acompanhamento(s) para aprovação.`);
+  addLog(
+    db,
+    `Agente Pós-Venda: ${queued} acompanhamento(s) gerado(s) (prazo: ${postSaleDays} dias${
+      skippedByDays > 0 ? `, ${skippedByDays} aguardando completar ${postSaleDays} dias` : ""
+    }).`
+  );
   saveDatabase(db);
-  return res.json({ ok: true, queued, state: sanitizeStateForClient(db) });
+  return res.json({
+    ok: true,
+    queued,
+    skippedByDays,
+    postSaleDays,
+    state: sanitizeStateForClient(db),
+  });
 });
 
 // Atualizar status/regra dos Agentes de IA
@@ -2377,8 +2741,8 @@ app.post("/api/agents/social/generate", requireAuth, async (req, res) => {
   return res.status(201).json({ ok: true, carousel, state: sanitizeStateForClient(db) });
 });
 
-// Financeiro: lançamentos, baixa e conferência da manhã + cobranças
-app.post("/api/transactions", requireAuth, (req, res) => {
+// Financeiro: lançamentos, baixa, exclusão individual e conferência da manhã
+app.post("/api/transactions", requireAuth, async (req, res) => {
   const db = loadDatabase();
   const { type, client, phone, description, amount, dueDate } = req.body || {};
   const numericAmount = Number(amount);
@@ -2407,32 +2771,50 @@ app.post("/api/transactions", requireAuth, (req, res) => {
   if (txType === "cobrança") {
     const cfg = getEffectiveConfig(db);
     const pixInfo = cfg.pixKey ? ` Chave PIX: ${cfg.pixKey}.` : "";
-    db.approvals.unshift({
-      id: `apr-fin-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      actionType: "whatsapp_collection",
-      category: "Financeiro • Cobrança",
-      agent: "Financeiro IA",
-      title: `Cobrança — ${tx.client} (${formatBRL(numericAmount)})`,
-      targetContact: `${tx.client}${tx.phone ? ` (${tx.phone})` : ""}`,
-      proposedAction: `Olá ${tx.client}, aqui é do financeiro da Jancieli Conhaqui Advocacia. Lembramos da parcela "${tx.description}" no valor de ${formatBRL(
-        numericAmount
-      )}.${pixInfo} Qualquer dúvida estamos à disposição.`,
-      payloadSummary: `Valor: ${formatBRL(numericAmount)} • Vencimento: ${
-        tx.dueDate || "Hoje"
-      }`,
-      status: "pendente",
-      createdAt: nowTimeLabel(),
-      transactionId: txId,
-      toPhone: normalizePhone(tx.phone),
-    });
-  }
+    const message = `Olá ${tx.client}, aqui é do financeiro da Jancieli Conhaqui Advocacia. Lembramos da parcela "${tx.description}" no valor de ${formatBRL(
+      numericAmount
+    )}.${pixInfo} Qualquer dúvida estamos à disposição.`;
 
-  addLog(
-    db,
-    txType === "cobrança"
-      ? `Cobrança de ${formatBRL(numericAmount)} para ${tx.client} enviada para aprovação.`
-      : `Lançamento (${txType}) de ${formatBRL(numericAmount)} registrado para ${tx.client}.`
-  );
+    if (db.strictApprovalMode) {
+      db.approvals.unshift({
+        id: `apr-fin-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        actionType: "whatsapp_collection",
+        category: "Financeiro • Cobrança",
+        agent: "Financeiro IA",
+        title: `Cobrança — ${tx.client} (${formatBRL(numericAmount)})`,
+        targetContact: `${tx.client}${tx.phone ? ` (${tx.phone})` : ""}`,
+        proposedAction: message,
+        payloadSummary: `Valor: ${formatBRL(numericAmount)} • Vencimento: ${
+          tx.dueDate || "Hoje"
+        }`,
+        status: "pendente",
+        createdAt: nowTimeLabel(),
+        transactionId: txId,
+        toPhone: normalizePhone(tx.phone),
+      });
+      addLog(
+        db,
+        `Cobrança de ${formatBRL(numericAmount)} para ${tx.client} enviada para aprovação.`
+      );
+    } else {
+      const wa = await sendWhatsAppMessage(db, {
+        toPhone: tx.phone,
+        text: message,
+      });
+      tx.status = wa.sent ? "enviado" : "aguardando_aprovacao";
+      addLog(
+        db,
+        `Cobrança de ${formatBRL(numericAmount)} para ${tx.client} disparada no Modo Flex (${
+          wa.sent ? "WhatsApp enviado" : wa.reason
+        }).`
+      );
+    }
+  } else {
+    addLog(
+      db,
+      `Lançamento (${txType}) de ${formatBRL(numericAmount)} registrado para ${tx.client}.`
+    );
+  }
 
   saveDatabase(db);
   return res.status(201).json({ ok: true, state: sanitizeStateForClient(db) });
@@ -2452,12 +2834,31 @@ app.patch("/api/transactions/:id", requireAuth, (req, res) => {
   return res.json({ ok: true, state: sanitizeStateForClient(db) });
 });
 
-app.post("/api/finance/morning-check", requireAuth, (req, res) => {
+// Excluir lançamento financeiro individual
+app.delete("/api/transactions/:id", requireAuth, (req, res) => {
+  const db = loadDatabase();
+  const target = db.transactions.find((t) => t.id === req.params.id);
+  if (!target) {
+    return res.status(404).json({ ok: false, error: "Lançamento não encontrado." });
+  }
+  db.transactions = db.transactions.filter((t) => t.id !== req.params.id);
+  db.approvals = db.approvals.filter(
+    (a) => !(a.transactionId === req.params.id && a.status === "pendente")
+  );
+  addLog(
+    db,
+    `Lançamento removido: ${target.client} (${formatBRL(target.amount)}).`
+  );
+  saveDatabase(db);
+  return res.json({ ok: true, state: sanitizeStateForClient(db) });
+});
+
+app.post("/api/finance/morning-check", requireAuth, async (req, res) => {
   const db = loadDatabase();
   if (req.body?.openingBalance !== undefined) {
     db.morningCashCheck.openingBalance = Number(req.body.openingBalance) || 0;
   }
-  const result = runMorningFinanceAgent(db);
+  const result = await runMorningFinanceAgent(db);
   saveDatabase(db);
   return res.json({ ok: true, result, state: sanitizeStateForClient(db) });
 });
@@ -2569,6 +2970,10 @@ app.post("/api/approvals/:id/approve", requireAuth, async (req, res) => {
     const client = db.clients.find((c) => c.id === target.clientId);
     if (client) {
       if (target.proposedSlot) client.stage = "Reunião Confirmada";
+      if (target.category === "Pós-Venda") {
+        client.postSaleCompleted = true;
+        client.lastPostSaleDate = todayIsoBrazil();
+      }
       client.history.push({
         id: `h-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         sender: "aprovado",
@@ -2621,8 +3026,15 @@ app.post("/api/approvals/:id/reject", requireAuth, (req, res) => {
   return res.json({ ok: true, state: sanitizeStateForClient(db) });
 });
 
-// Limpar apenas dados operacionais mantendo conexões configuradas
-app.post("/api/reset", requireAuth, (_req, res) => {
+// Limpar apenas dados operacionais mantendo conexões configuradas (exige senha da Dra. Jancieli)
+app.post("/api/reset", requireAuth, (req, res) => {
+  const password = String(req.body?.password || "");
+  if (password !== ADMIN_PASSWORD) {
+    return res.status(403).json({
+      ok: false,
+      error: "Senha incorreta. Informe a senha da Dra. Jancieli para limpar os dados.",
+    });
+  }
   const current = loadDatabase();
   const fresh = defaultDatabase();
   fresh.connections = current.connections;
