@@ -208,7 +208,7 @@ function defaultAgents() {
     {
       id: "ag-financeiro",
       name: "Financeiro IA (Caixa do Dia + Cobrança)",
-      role: "Confere o caixa todo dia de manhã, detecta parcelas em atraso e prepara cobranças cordiais para aprovação.",
+      role: "Consolida o caixa do dia, detecta parcelas em atraso e prepara cobranças cordiais para aprovação.",
       requiresApproval: true,
       active: true,
       rule: "Reconciliar caixa matinal, localizar clientes vencidos e enfileirar cobrança com PIX para aprovação antes do disparo.",
@@ -485,7 +485,7 @@ function getEffectiveConfig(db) {
     db.connections.openai.model ||
     process.env.AI_MODEL ||
     process.env.OPENAI_MODEL ||
-    "gemini-3.5-flash-lite";
+    "claude-haiku-5-5";
   const normalizedModel =
     rawModel === "gemini-2.5-flash" ? "gemini-3.5-flash-lite" : rawModel;
 
@@ -586,6 +586,17 @@ async function callOpenAI(db, { systemPrompt, userPrompt, temperature = 0.35 }) 
     // 1. Provedor Anthropic Claude (sk-ant-... | claude-haiku-5-5 / claude-sonnet-5-5)
     if (cfg.aiProvider === "claude") {
       const modelId = cfg.aiModel || "claude-haiku-5-5";
+      const payload = {
+        model: modelId,
+        max_tokens: 1500,
+        system: enrichedSystemPrompt,
+        messages: [{ role: "user", content: userPrompt }],
+      };
+      // Claude Haiku 5.5 rejeita temperature/top_p/top_k com erro 400 (usa adaptive thinking)
+      if (!modelId.includes("haiku-5-5")) {
+        payload.temperature = temperature;
+      }
+
       const resp = await fetch("https://api.anthropic.com/v1/messages", {
         method: "POST",
         headers: {
@@ -593,20 +604,17 @@ async function callOpenAI(db, { systemPrompt, userPrompt, temperature = 0.35 }) 
           "x-api-key": cfg.aiApiKey,
           "anthropic-version": "2023-06-01",
         },
-        body: JSON.stringify({
-          model: modelId,
-          max_tokens: 1500,
-          temperature,
-          system: enrichedSystemPrompt,
-          messages: [{ role: "user", content: userPrompt }],
-        }),
+        body: JSON.stringify(payload),
       });
       if (!resp.ok) {
         console.error(`Claude (${modelId}) erro:`, resp.status);
         return null;
       }
       const data = await resp.json();
-      return data?.content?.[0]?.text?.trim() || null;
+      const textBlock = Array.isArray(data?.content)
+        ? data.content.find((b) => b.type === "text" && b.text)
+        : null;
+      return textBlock?.text?.trim() || null;
     }
 
     // 2. Provedor Google Gemini (AI Studio - Grátis: gemini-3.5-flash-lite / gemini-3.8-flash)
