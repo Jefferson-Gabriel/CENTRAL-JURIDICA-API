@@ -236,6 +236,7 @@ function defaultDatabase() {
       morningBriefHour: Number(process.env.MORNING_BRIEF_HOUR || 8),
       maxCostPerContract: Number(process.env.MAX_COST_PER_CONTRACT || 500),
       postSaleDays: 5,
+      firmTrainingPrompt: "",
     },
     lastMorningAutomationDate: null,
     connections: {
@@ -286,15 +287,23 @@ function defaultDatabase() {
       },
       openai: {
         connected: Boolean(
-          process.env.GEMINI_API_KEY ||
+          process.env.ANTHROPIC_API_KEY ||
+            process.env.CLAUDE_API_KEY ||
+            process.env.GEMINI_API_KEY ||
             process.env.GROQ_API_KEY ||
             process.env.OPENAI_API_KEY
         ),
-        label: "Motor de IA (Gemini / Groq / OpenAI)",
+        label: "Motor de IA (Claude / Gemini / Groq / OpenAI)",
         provider:
           process.env.AI_PROVIDER ||
-          (process.env.GROQ_API_KEY ? "groq" : "gemini"),
+          (process.env.ANTHROPIC_API_KEY || process.env.CLAUDE_API_KEY
+            ? "claude"
+            : process.env.GROQ_API_KEY
+            ? "groq"
+            : "gemini"),
         apiKey:
+          process.env.ANTHROPIC_API_KEY ||
+          process.env.CLAUDE_API_KEY ||
           process.env.GEMINI_API_KEY ||
           process.env.GROQ_API_KEY ||
           process.env.OPENAI_API_KEY ||
@@ -302,15 +311,19 @@ function defaultDatabase() {
         model:
           process.env.AI_MODEL ||
           process.env.OPENAI_MODEL ||
-          (process.env.GROQ_API_KEY
+          (process.env.ANTHROPIC_API_KEY || process.env.CLAUDE_API_KEY
+            ? "claude-haiku-5-5"
+            : process.env.GROQ_API_KEY
             ? "llama-3.3-70b-versatile"
             : "gemini-3.5-flash-lite"),
         lastSync:
+          process.env.ANTHROPIC_API_KEY ||
+          process.env.CLAUDE_API_KEY ||
           process.env.GEMINI_API_KEY ||
           process.env.GROQ_API_KEY ||
           process.env.OPENAI_API_KEY
             ? "Configurado via servidor"
-            : "Modo local gratuito (cole chave Gemini ou Groq para IA avançada)",
+            : "Aguardando chave API (Claude, Gemini ou Groq)",
       },
     },
     morningCashCheck: {
@@ -443,6 +456,8 @@ function sanitizeStateForClient(db) {
         ...db.connections.openai,
         hasApiKey: Boolean(
           db.connections.openai.apiKey ||
+            process.env.ANTHROPIC_API_KEY ||
+            process.env.CLAUDE_API_KEY ||
             process.env.GEMINI_API_KEY ||
             process.env.GROQ_API_KEY ||
             process.env.OPENAI_API_KEY
@@ -519,19 +534,24 @@ function getEffectiveConfig(db) {
     aiProvider: (() => {
       const key =
         db.connections.openai.apiKey ||
+        process.env.ANTHROPIC_API_KEY ||
+        process.env.CLAUDE_API_KEY ||
         process.env.GEMINI_API_KEY ||
         process.env.GROQ_API_KEY ||
         process.env.OPENAI_API_KEY ||
         "";
+      if (key.startsWith("sk-ant-")) return "claude";
       if (key.startsWith("AIza")) return "gemini";
       if (key.startsWith("gsk_")) return "groq";
       if (key.startsWith("sk-")) return "openai";
       return (
-        db.connections.openai.provider || process.env.AI_PROVIDER || "gemini"
+        db.connections.openai.provider || process.env.AI_PROVIDER || "claude"
       );
     })(),
     aiApiKey:
       db.connections.openai.apiKey ||
+      process.env.ANTHROPIC_API_KEY ||
+      process.env.CLAUDE_API_KEY ||
       process.env.GEMINI_API_KEY ||
       process.env.GROQ_API_KEY ||
       process.env.OPENAI_API_KEY ||
@@ -539,6 +559,8 @@ function getEffectiveConfig(db) {
     aiModel: normalizedModel,
     openAiKey:
       db.connections.openai.apiKey ||
+      process.env.ANTHROPIC_API_KEY ||
+      process.env.CLAUDE_API_KEY ||
       process.env.GEMINI_API_KEY ||
       process.env.GROQ_API_KEY ||
       process.env.OPENAI_API_KEY ||
@@ -548,15 +570,46 @@ function getEffectiveConfig(db) {
 }
 
 /**
- * Chamada unificada aos provedores de IA (Google Gemini 3.5/3.8, Groq ou OpenAI),
- * com fallback automático em caso de sobrecarga e fallback local gratuito.
+ * Chamada unificada aos provedores de IA (Anthropic Claude, Google Gemini, Groq ou OpenAI),
+ * injetando o treinamento personalizado do escritório da Dra. Jancieli.
  */
 async function callOpenAI(db, { systemPrompt, userPrompt, temperature = 0.35 }) {
   const cfg = getEffectiveConfig(db);
   if (!cfg.aiApiKey) return null;
 
+  const customTraining = String(db.settings?.firmTrainingPrompt || "").trim();
+  const enrichedSystemPrompt = customTraining
+    ? `${systemPrompt}\n\nDIRETRIZES E TREINAMENTO PERSONALIZADO DO ESCRITÓRIO (DRA. JANCIELI):\n${customTraining}`
+    : systemPrompt;
+
   try {
-    // 1. Provedor Google Gemini (AI Studio - Grátis: gemini-3.5-flash-lite / gemini-3.8-flash)
+    // 1. Provedor Anthropic Claude (sk-ant-... | claude-haiku-5-5 / claude-sonnet-5-5)
+    if (cfg.aiProvider === "claude") {
+      const modelId = cfg.aiModel || "claude-haiku-5-5";
+      const resp = await fetch("https://api.anthropic.com/v1/messages", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-api-key": cfg.aiApiKey,
+          "anthropic-version": "2023-06-01",
+        },
+        body: JSON.stringify({
+          model: modelId,
+          max_tokens: 1500,
+          temperature,
+          system: enrichedSystemPrompt,
+          messages: [{ role: "user", content: userPrompt }],
+        }),
+      });
+      if (!resp.ok) {
+        console.error(`Claude (${modelId}) erro:`, resp.status);
+        return null;
+      }
+      const data = await resp.json();
+      return data?.content?.[0]?.text?.trim() || null;
+    }
+
+    // 2. Provedor Google Gemini (AI Studio - Grátis: gemini-3.5-flash-lite / gemini-3.8-flash)
     if (cfg.aiProvider === "gemini") {
       const primaryModel = cfg.aiModel || "gemini-3.5-flash-lite";
       const candidates =
@@ -572,7 +625,7 @@ async function callOpenAI(db, { systemPrompt, userPrompt, temperature = 0.35 }) 
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            systemInstruction: { parts: [{ text: systemPrompt }] },
+            systemInstruction: { parts: [{ text: enrichedSystemPrompt }] },
             contents: [{ role: "user", parts: [{ text: userPrompt }] }],
             generationConfig: { temperature },
           }),
@@ -588,7 +641,7 @@ async function callOpenAI(db, { systemPrompt, userPrompt, temperature = 0.35 }) 
       return null;
     }
 
-    // 2. Provedor Groq (Grátis e ultrarrápido) ou 3. OpenAI
+    // 3. Provedor Groq (Grátis) ou 4. OpenAI
     const endpoint =
       cfg.aiProvider === "groq"
         ? "https://api.groq.com/openai/v1/chat/completions"
@@ -606,7 +659,7 @@ async function callOpenAI(db, { systemPrompt, userPrompt, temperature = 0.35 }) 
         model: cfg.aiModel || defaultModel,
         temperature,
         messages: [
-          { role: "system", content: systemPrompt },
+          { role: "system", content: enrichedSystemPrompt },
           { role: "user", content: userPrompt },
         ],
       }),
@@ -1476,8 +1529,13 @@ app.get("/api/state", requireAuth, (_req, res) => {
 
 app.patch("/api/settings", requireAuth, (req, res) => {
   const db = loadDatabase();
-  const { strictApprovalMode, morningBriefHour, maxCostPerContract, postSaleDays } =
-    req.body || {};
+  const {
+    strictApprovalMode,
+    morningBriefHour,
+    maxCostPerContract,
+    postSaleDays,
+    firmTrainingPrompt,
+  } = req.body || {};
 
   if (typeof strictApprovalMode === "boolean") {
     db.strictApprovalMode = strictApprovalMode;
@@ -1490,6 +1548,9 @@ app.patch("/api/settings", requireAuth, (req, res) => {
   }
   if (postSaleDays !== undefined) {
     db.settings.postSaleDays = Math.max(1, Number(postSaleDays) || 5);
+  }
+  if (typeof firmTrainingPrompt === "string") {
+    db.settings.firmTrainingPrompt = firmTrainingPrompt.trim();
   }
 
   saveDatabase(db);
@@ -1649,10 +1710,46 @@ app.post("/api/connections/:key/test", requireAuth, async (req, res) => {
       return res.json({
         ok: false,
         message:
-          "Cole uma chave gratuita do Google Gemini (AIza...), Groq (gsk_...) ou OpenAI (sk-...).",
+          "Cole a chave do Claude (sk-ant-...), Google Gemini (AIza...), Groq (gsk_...) ou OpenAI (sk-...).",
       });
     }
     try {
+      if (cfg.aiProvider === "claude") {
+        const modelName = cfg.aiModel || "claude-haiku-5-5";
+        const resp = await fetch("https://api.anthropic.com/v1/messages", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-api-key": cfg.aiApiKey,
+            "anthropic-version": "2023-06-01",
+          },
+          body: JSON.stringify({
+            model: modelName,
+            max_tokens: 16,
+            messages: [{ role: "user", content: "Responda apenas: OK" }],
+          }),
+        });
+        const errData = resp.ok ? null : await resp.json().catch(() => ({}));
+        if (resp.ok) {
+          db.connections.openai.connected = true;
+          db.connections.openai.provider = "claude";
+          db.connections.openai.model = modelName;
+          db.connections.openai.lastSync = `Claude OK (${modelName}) às ${nowTimeLabel()}`;
+          saveDatabase(db);
+          return res.json({
+            ok: true,
+            message: `Claude (Anthropic) conectado com sucesso (modelo ${modelName})!`,
+            state: sanitizeStateForClient(db),
+          });
+        }
+        return res.json({
+          ok: false,
+          message: `Anthropic Claude recusou (${resp.status}): ${
+            errData?.error?.message || "Verifique sua chave e créditos em platform.claude.com."
+          }`,
+        });
+      }
+
       if (cfg.aiProvider === "gemini") {
         const modelName = cfg.aiModel || "gemini-3.5-flash-lite";
         const resp = await fetch(
